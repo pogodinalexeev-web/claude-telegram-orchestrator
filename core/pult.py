@@ -19,16 +19,18 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 import urllib.parse
 from pathlib import Path
 
 import engine
 import meters
-from botctx import log
+from botctx import CACHE_DIR, PROFILE, chat_title, log, topic_label
+import pult_speed
 
 CLAUDE_MODELS = [("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5")]
-CODEX_MODELS = [("gpt-6-astra", "GPT-6 Astra")]
+CODEX_MODELS = [("gpt-6.2-sol", "GPT-6.2 Sol")]
 EFFORTS = {
     "claude": ["low", "medium", "high", "xhigh", "max"],
     "codex": ["low", "medium", "high"],
@@ -37,6 +39,7 @@ EFFORT_RU = {"low": "низкое", "medium": "среднее", "high": "выс�
              "xhigh": "очень высокое", "max": "максимум"}
 ENGINE_RU = {"claude": "Клод", "codex": "Кодекс"}
 COMMANDS = ("/model", "/pult")
+_MODEL_SETTINGS_LOCK = threading.Lock()
 
 
 def models(eng):
@@ -65,9 +68,36 @@ def _write(path, cfg):
     tmp.replace(path)
 
 
-def state():
+def scoped_profile():
+    return Path(PROFILE.get("secrets_dir") or "").name in pult_speed.PROFILES
+
+
+def speed_available():
+    return scoped_profile() and engine.codex_available()
+
+
+def _conversation_choices(owner):
+    default = str(owner or PROFILE.get("owner_uid") or "")
+    topics = pult_speed.read(CACHE_DIR / "topics.json")
+    keys = set(topics)
+    for path in (*engine.SESSIONS.values(), CACHE_DIR / "chats.json"):
+        keys.update(pult_speed.read(path))
+    keys = [key for key in sorted(keys) if pult_speed.KEY.fullmatch(key) and key != default]
+    choices = [(default, "Моя личка")]
+    for key in keys:
+        chat, _, thread = key.partition(":t")
+        name = chat_title(int(chat)) or ("Личка " + chat if not chat.startswith("-") else "Группа " + chat)
+        if chat == default:
+            name = "Моя личка"
+        if thread:
+            name += " · " + topic_label(int(chat), int(thread))
+        choices.append((key, name))
+    return choices
+
+
+def state(conversation=None):
     """(движок, модель, усилие) как их сейчас увидит следующий ход."""
-    eng = engine.stored()
+    eng = engine.stored(conversation)
     cfg = _read(_path(eng))
     return eng, cfg.get("model") or "", cfg.get("effort") or "medium"
 
@@ -80,9 +110,9 @@ def model_label(eng, model):
     return model or "по умолчанию"
 
 
-def render():
+def render(conversation=None):
     """Текст и клавиатура пульта."""
-    eng, model, effort = state()
+    eng, model, effort = state(conversation)
     text = (f"🎛 Пульт\n\n"
             f"Движок: {ENGINE_RU[eng]}\n"
             f"Модель: {model_label(eng, model)}\n"
@@ -101,11 +131,15 @@ def render():
     btns = [{"text": ("✓ " if effort == f else "") + EFFORT_RU[f],
              "callback_data": f"pult:f:{f}"} for f in effs]
     rows.extend(btns[i:i + 3] for i in range(0, len(btns), 3))
+    if conversation is not None and speed_available() and eng == "codex":
+        fast = pult_speed.enabled(CACHE_DIR, engine._key_str(conversation))
+        rows.append([{"text": "⚡ Выключить Fast" if fast else "⚡ Включить Fast",
+                      "callback_data": "pult:s:standard" if fast else "pult:s:fast"}])
     rows.append([{"text": "✖ закрыть", "callback_data": "pult:x"}])
     return text, {"inline_keyboard": rows}
 
 
-def apply(data):
+def apply(data, conversation=None):
     """Разобрать `pult:...` и записать выбор. Возвращает True, если пульт надо
     перерисовать, False, если его закрыли. Чужое и битое молча пропускает."""
     parts = (data or "").split(":")
@@ -115,10 +149,18 @@ def apply(data):
     if kind == "x":
         return False
     if kind == "e":
-        if val in ENGINE_RU and engine.codex_available() and engine.stored() != val:
-            engine.set_engine(val, reason="pult")
+        if val in ENGINE_RU and engine.codex_available() and engine.stored(conversation) != val:
+            if conversation is not None:
+                engine.set_for(conversation, val, reason="pult")
+            else:
+                engine.set_engine(val, reason="pult")
         return True
-    eng = engine.stored()
+    eng = engine.stored(conversation)
+    if kind == "s":
+        if conversation is not None and speed_available() and eng == "codex" and val in ("fast", "standard"):
+            legacy = None if _model_only() else engine._bridge().with_name("session-service-tiers.json")
+            pult_speed.set_speed(CACHE_DIR, engine._key_str(conversation), val == "fast", legacy)
+        return True
     path = _path(eng)
     cfg = _read(path)
     if kind == "m":
@@ -205,18 +247,120 @@ def meters_view(chat_id):
     return rows
 
 
-def webapp_state(chat_id=None):
+# Доски «Лимиты · Деньги · Машина» (18.10.2026, слово хозяина стенда 23:21: «чтобы они были
+# красивые, функциональные… метрики должны быть там реальные»). Цифры собирает внешний сборщик
+# (у хозяина стенда `.claude/pult/dash/collect.py` хранилища) в <cache_dir>/dash.json; ядро только
+# читает файл и, если он старше минуты, будит сборщик по ссылке ~/.config/claude-tg/dash-collect.
+# Нет файла, значит нет и досок: у ботов друзей страница остаётся прежней.
+DASH_FILE = meters.METERS_FILE.parent / "dash.json"
+DASH_CMD = Path.home() / ".config" / "claude-tg" / "dash-collect"
+DASH_STALE = 60
+
+
+def dash_refresh():
+    """Кнопка «обновить»: пересобрать цифры сейчас, мимо всех кэшей, и дождаться."""
+    if not DASH_CMD.exists():
+        return
+    try:
+        import subprocess
+        subprocess.run(["python3", str(DASH_CMD)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=45, env=dict(os.environ, DASH_FORCE="1"))
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"pult dash refresh error: {e}")
+
+
+def dash_view():
+    try:
+        age = time.time() - DASH_FILE.stat().st_mtime
+    except OSError:
+        age = None
+    if DASH_CMD.exists() and (age is None or age > DASH_STALE):
+        try:
+            import subprocess
+            subprocess.Popen(["python3", str(DASH_CMD)], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            log(f"pult dash collect error: {e}")
+    if age is None:
+        return None
+    try:
+        return json.loads(DASH_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+DASH_SEARCH = Path.home() / ".config" / "claude-tg" / "dash-search"
+DASH_DOC = Path.home() / ".config" / "claude-tg" / "dash-doc"
+DASH_SAVE = Path.home() / ".config" / "claude-tg" / "dash-save"
+
+
+def dash_doc(path):
+    """Текст заметки для чтения прямо в пульте: внешний скрипт отдаёт JSON {path, text}
+    и сам решает, что закрыто. Нет скрипта, значит нет документа."""
+    if not DASH_DOC.exists():
+        return {"error": "чтение документов не настроено"}
+    try:
+        import subprocess
+        r = subprocess.run(["python3", str(DASH_DOC), path[:400]], capture_output=True, text=True, timeout=15)
+        return json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        log(f"pult dash doc error: {e}")
+        return {"error": "документ не открылся"}
+
+
+def dash_save(req):
+    """Сохранение документа из вкладки «Показ» (19.10.2026, слово хозяина стенда 14:30: «чтоб он
+    был редактируемый»). Внешний скрипт получает JSON {path, text, mt} и сам решает, что можно
+    писать и не затёр ли кто файл после открытия. Нет скрипта, значит запись закрыта."""
+    if not DASH_SAVE.exists():
+        return {"error": "запись документов не настроена"}
+    try:
+        import subprocess
+        r = subprocess.run(["python3", str(DASH_SAVE)], input=json.dumps(req, ensure_ascii=False),
+                           capture_output=True, text=True, timeout=15)
+        return json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        log(f"pult dash save error: {e}")
+        return {"error": "не сохранилось"}
+
+
+def dash_search(q):
+    """Смысловой поиск для вкладки «Мозг»: внешний скрипт отдаёт JSON со списком находок.
+    Нет скрипта, значит пусто."""
+    if not DASH_SEARCH.exists():
+        return []
+    try:
+        import subprocess
+        r = subprocess.run(["python3", str(DASH_SEARCH), q[:200]], capture_output=True, text=True, timeout=25)
+        found = json.loads(r.stdout or "[]")
+        return found if isinstance(found, list) else []
+    except Exception as e:
+        log(f"pult dash search error: {e}")
+        return []
+
+
+def _model_only():
+    return Path(PROFILE.get("secrets_dir") or "").name == "claude-tg-beta"
+
+
+def webapp_state(chat_id=None, conversation=None, choices=None):
     """Состояние для страницы: что выбрано и из чего выбирать."""
-    eng, model, effort = state()
+    eng, model, effort = state(conversation)
     base = (model or "").split("[", 1)[0]
     return {
-        "meters": meters_view(chat_id),
+        "dash": None if _model_only() else dash_view(),
+        "meters": {} if _model_only() else meters_view(chat_id),
+        "conversation": engine._key_str(conversation) if conversation is not None else None,
+        "conversations": choices or [],
         "engine": eng,
         "engines": ([[e, ENGINE_RU[e]] for e in ("claude", "codex")]
                     if engine.codex_available() else []),
         "model": base,
         "model_label": model_label(eng, model),
         "models": [[i, mid, name] for i, (mid, name) in enumerate(models(eng))],
+        "fast_available": speed_available(),
+        "fast_enabled": bool(eng == "codex" and speed_available() and conversation is not None
+                             and pult_speed.enabled(CACHE_DIR, engine._key_str(conversation))),
         "effort": effort,
         "efforts": [[f, EFFORT_RU[f]] for f in EFFORTS[eng]],
     }
@@ -230,109 +374,41 @@ def webapp_api(body, token, allowed):
         return 401, {"ok": False, "error": "bad initData"}
     if user["id"] not in allowed:
         return 403, {"ok": False, "error": "not allowed"}
+    choices = _conversation_choices(user["id"]) if scoped_profile() else []
+    conversation = None
+    if choices:
+        key = body.get("conversation") or choices[0][0]
+        if not isinstance(key, str) or key not in dict(choices):
+            return 400, {"ok": False, "error": "unknown conversation"}
+        conversation = pult_speed.chat_key(key)
+    if _model_only() and any(body.get(field) for field in ("q", "doc", "save")):
+        return 404, {"ok": False, "error": "not available"}
+    q = (body or {}).get("q")
+    if isinstance(q, str) and q.strip():
+        return 200, {"ok": True, "found": dash_search(q.strip())}
+    doc = (body or {}).get("doc")
+    if isinstance(doc, str) and doc.strip():
+        return 200, {"ok": True, "doc": dash_doc(doc.strip())}
+    save = (body or {}).get("save")
+    if isinstance(save, dict) and isinstance(save.get("text"), str):
+        res = dash_save({k: save.get(k) for k in ("path", "text", "mt")})
+        log(f"pult webapp: uid={user['id']} save {str(save.get('path'))[:80]} → {'ok' if res.get('ok') else res.get('error')}")
+        return 200, {"ok": True, "saved": res}
+    if (body or {}).get("refresh") is True and not _model_only():
+        dash_refresh()
     action = (body or {}).get("action") or ""
     if action:
         if not isinstance(action, str) or not action.startswith("pult:") or action == "pult:x":
             return 400, {"ok": False, "error": "bad action"}
-        apply(action)
-        log(f"pult webapp: uid={user['id']} {action}")
-    return 200, {"ok": True, "state": webapp_state(user["id"])}
+        if action.startswith("pult:s:"):
+            if not speed_available() or conversation is None or engine.stored(conversation) != "codex":
+                return 400, {"ok": False, "error": "Быстрый режим доступен в Codex"}
+            if action not in ("pult:s:fast", "pult:s:standard"):
+                return 400, {"ok": False, "error": "bad speed"}
+        with _MODEL_SETTINGS_LOCK:
+            apply(action, conversation)
+        log(f"pult webapp: uid={user['id']} {action} conversation={conversation}")
+    return 200, {"ok": True, "state": webapp_state(user["id"], conversation, choices)}
 
 
-PAGE_HTML = """<!doctype html>
-<html lang="ru"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>Пульт бота: движок, модель, усилие</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>
-:root{--bg:var(--tg-theme-bg-color,#17212b);--fg:var(--tg-theme-text-color,#f5f5f5);
---hint:var(--tg-theme-hint-color,#8a9aa9);--sec:var(--tg-theme-secondary-bg-color,#232e3c);
---acc:var(--tg-theme-button-color,#5288c1);--accfg:var(--tg-theme-button-text-color,#fff)}
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;padding:18px 16px 28px;background:var(--bg);color:var(--fg);
-font:16px/1.35 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}
-h1{font-size:20px;margin:0 0 4px}.sub{color:var(--hint);font-size:14px;margin:0 0 18px}
-.card{background:var(--sec);border-radius:14px;padding:14px;margin:0 0 14px}
-.lbl{color:var(--hint);font-size:13px;text-transform:uppercase;letter-spacing:.04em;margin:0 0 10px}
-.row{display:flex;flex-wrap:wrap;gap:8px}
-button{flex:1 1 30%;min-height:46px;border:0;border-radius:11px;padding:10px 8px;
-background:var(--bg);color:var(--fg);font:inherit;font-weight:500;cursor:pointer;transition:transform .08s}
-button:active{transform:scale(.96)}button.on{background:var(--acc);color:var(--accfg)}
-button:disabled{opacity:.5}
-.note{color:var(--hint);font-size:13px;text-align:center;margin-top:6px}
-.err{color:#e5534b;text-align:center;margin:20px 0}
-.m{margin:0 0 12px}.m:last-child{margin:0}.mh{display:flex;justify-content:space-between;font-size:15px;margin:0 0 6px}
-.mh b{font-weight:600}.mh span{color:var(--hint);font-size:13px}
-.track{height:10px;border-radius:6px;background:var(--bg);overflow:hidden}
-.fill{height:100%;border-radius:6px;background:var(--acc)}.fill.warn{background:#d9a03f}.fill.bad{background:#e5534b}
-</style></head><body>
-<h1>Пульт</h1><p class="sub" id="sum">загружаю…</p>
-<div id="meters"></div>
-<div id="ui"></div>
-<p class="note">Меняется со следующего сообщения, беседа сохраняется.</p>
-<script>
-const tg = window.Telegram && Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
-const ui = document.getElementById('ui'), sum = document.getElementById('sum');
-let busy = false;
-function card(title, items, cur, mk) {
-  if (!items || items.length < 2) return '';
-  return '<div class="card"><div class="lbl">' + title + '</div><div class="row">' +
-    items.map(it => { const [act, val, name] = mk(it);
-      return '<button data-a="' + act + '"' + (val === cur ? ' class="on"' : '') + '>' + name + '</button>';
-    }).join('') + '</div></div>';
-}
-function fmtTok(n) { return n >= 1e6 ? (Math.round(n / 1e5) / 10) + 'M' : (n >= 1000 ? Math.round(n / 1000) + 'k' : String(n)); }
-function fmtReset(t) {
-  if (!t) return '';
-  const d = new Date(t * 1000), now = new Date();
-  const hm = d.toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'});
-  const same = d.toDateString() === now.toDateString();
-  return 'сброс ' + (same ? hm : d.toLocaleDateString('ru-RU', {day: '2-digit', month: '2-digit'}) + ' ' + hm);
-}
-function meters(rows) {
-  const box = document.getElementById('meters');
-  if (!rows || !rows.length) { box.innerHTML = ''; return; }
-  const groups = {};
-  rows.forEach(r => (groups[r.group] = groups[r.group] || []).push(r));
-  box.innerHTML = Object.keys(groups).map(g => '<div class="card"><div class="lbl">' + g + '</div>' +
-    groups[g].map(r => {
-      const pct = r.pct;
-      const right = r.tokens != null
-        ? fmtTok(r.tokens) + (r.window ? ' из ' + fmtTok(r.window) : '')
-        : (pct + '%' + (r.resets ? ' · ' + fmtReset(r.resets) : ''));
-      const cls = pct == null ? '' : (pct >= 85 ? ' bad' : (pct >= 60 ? ' warn' : ''));
-      return '<div class="m"><div class="mh"><b>' + r.title + '</b><span>' + right + '</span></div>' +
-        (pct == null ? '' : '<div class="track"><div class="fill' + cls + '" style="width:' + Math.max(pct, 2) + '%"></div></div>') +
-        '</div>';
-    }).join('') + '</div>').join('');
-}
-function draw(s) {
-  meters(s.meters);
-  const eng = (s.engines.find(e => e[0] === s.engine) || [0, ''])[1];
-  const eff = (s.efforts.find(e => e[0] === s.effort) || [0, s.effort])[1];
-  sum.textContent = (eng ? eng + ', ' : '') + s.model_label + ', усилие ' + eff;
-  ui.innerHTML =
-    card('Движок', s.engines, s.engine, e => ['pult:e:' + e[0], e[0], e[1]]) +
-    card('Модель', s.models, s.model, m => ['pult:m:' + m[0], m[1], m[2]]) +
-    card('Усилие', s.efforts, s.effort, f => ['pult:f:' + f[0], f[0], f[1]]);
-  ui.querySelectorAll('button').forEach(b => b.onclick = () => send(b.dataset.a));
-}
-async function send(action) {
-  if (busy) return; busy = true;
-  ui.querySelectorAll('button').forEach(b => b.disabled = true);
-  try {
-    const r = await fetch('api', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({initData: tg ? tg.initData : '', action: action || ''})});
-    const j = await r.json();
-    if (!j.ok) throw new Error(j.error || r.status);
-    draw(j.state);
-    if (action && tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
-  } catch (e) {
-    ui.innerHTML = '<p class="err">Не открылось: ' + e.message + '.<br>Открой пульт кнопкой в чате с ботом.</p>';
-  } finally { busy = false; }
-}
-send('');
-</script></body></html>
-"""
+PAGE_HTML = (Path(__file__).with_name("pult_page.html")).read_text(encoding="utf-8")

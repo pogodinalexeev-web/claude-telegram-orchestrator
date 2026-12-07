@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Запуск модели: резидентный процесс, живая панель, СТОП, догонка.
+"""Запуск модели: резидентный процесс, живая панель, СТОП, досыл.
 
 Главный и самый нервный кусок бота. Что здесь происходит по шагам: берётся
 замок на чат (один ход в один момент), поднимается или переиспользуется
@@ -8,9 +8,9 @@
 живая панель «думаю…».
 
 Две механики, из-за которых код такой плотный. Первая — кнопка СТОП: она
-должна срабатывать мгновенно, посреди потока. Вторая — догонка: новое
-сообщение во время ответа не ждёт в очереди, а прерывает текущий ход
-по-хорошему (процесс жив, история цела) и склеивается с ним в один ответ.
+должна срабатывать мгновенно, посреди потока. Вторая — досыл: новое
+сообщение во время ответа дописывается внутрь идущего хода (движок берёт его
+на ближайшей границе), панель переезжает под него, ответ один.
 Обе живут на общих словарях состояния из botctx и на замках.
 
 Переписывать это при распиле не стали ни строчки: код перенесён дословно.
@@ -25,16 +25,29 @@ from pathlib import Path
 from botctx import (
     CLAUDE_BIN, CLAUDE_TIMEOUT, PROFILE, ResidentClaude,
     STATUS_PANEL_MIN_INTERVAL_SEC, VAULT, log,
-    _INTERRUPTED_SENTINEL, _INTERRUPT_FLAGS, _RESIDENT, _RESIDENT_LOCK,
+    _INTERRUPTED_SENTINEL, _RESIDENT, _RESIDENT_LOCK,
     _RESIDENT_SEEN,
     _RUNNING_PROCS, _RUNNING_PROCS_LOCK, _STOP_FLAGS, _STOP_POSTED,
-    _STOP_KEYBOARD, _STREAM_PARTIAL, _get_turn_lock, _FOLLOWUP_GATES,
+    _STOP_KEYBOARD, _STREAM_PARTIAL, _get_turn_lock,
     carry, ckey, ckey_topic, in_topic, topic_session_name,
 )
 import engine
 import meters
 from prompt import SYSTEM_PROMPT, build_system_prompt, load_persona
 from tgapi import api, build_status_panel, strip_html, think_spin, _BENIGN_API_ERRORS
+
+
+def _resident_cwd(chat_key):
+    """Рабочая папка конкретной темы; все остальные беседы остаются в vault."""
+    if isinstance(chat_key, tuple) and len(chat_key) == 2:
+        key = f"{chat_key[0]}:t{int(chat_key[1])}"
+        configured = (PROFILE.get("topic_workspace") or {}).get(key)
+        if configured:
+            path = Path(configured).expanduser()
+            if not path.is_dir():
+                raise RuntimeError(f"topic workspace does not exist: {path}")
+            return str(path)
+    return str(VAULT)
 
 # «Ничейный ход» — резидент проснулся сам (напоминалка, фоновая задача) и
 # выдал текст, которого никто не просил. Обработка такого хода живёт в turn.py,
@@ -56,10 +69,9 @@ def _stray_in_topic(chat_id, thread_id, events):
 
 
 # 25.09.2026 (слово хозяина 04:29 «надо режим досылания делать»): что делать с сообщением,
-# пришедшим посреди хода. «interrupt» — старая догонка: ход рвётся, обрывок «✂️ прервано»,
-# новое сообщение отдельным ходом. «soft» — ход не рвётся, сообщение дописывается внутрь
-# него, в чат метка «➕ поправка». Выключатель — поле "followup" в settings_json хозяина
-# (у хозяина это ~/.claude/bot-model.json), по умолчанию interrupt: соседи не меняются.
+# пришедшим посреди хода. До 22.10.2026 была ещё «догонка» (ход рвался, обрывок «✂️»,
+# новое сообщение отдельным ходом). С 22.10.2026 (слово хозяина стенда 15:45: «только досыл, не через
+# стоп») режим один: ход не рвётся, сообщение дописывается внутрь него, в панели «➕».
 _SOFT_PREFIX = (
     "[Хозяин дослал это по ходу твоего ответа, не дожидаясь конца. Ответ НЕ прерван: "
     "учти досланное и продолжай с того места, где был. Уже написанное не повторяй, "
@@ -67,32 +79,28 @@ _SOFT_PREFIX = (
 )
 
 
-def _followup_mode():
-    try:
-        _settings = engine.bin_and_settings(engine.stored())[1]
-        return json.loads(Path(_settings).read_text()).get("followup") or "interrupt"
-    except Exception:
-        return "interrupt"
+# Панель идущего хода беседы: досланное встаёт в чат ниже неё, и панель переезжает
+# вниз за ним (иначе её уталкивает вверх и кажется, что бот молчит, 22.10.2026).
+_PANEL_MOVERS = {}
 
 
 def _soft_followup(chat_id, prompt_text):
-    """Дописать сообщение в идущий ход. False — резидента нет или запись не прошла,
-    тогда зовущий откатывается на старую догонку. chat_id здесь — ключ беседы (ckey)."""
+    """Дописать сообщение в идущий разговор. False — разговора нет (резидента нет
+    или ход только что кончился), тогда зовущий ждёт замок и ведёт обычный ход.
+    chat_id здесь — ключ беседы (ckey)."""
     with _RESIDENT_LOCK:
         running = _RESIDENT.get(chat_id)
     if running is None or not running.is_alive():
         return False
-    # ворота до инъекции: если досланное встанет отдельным ходом, его ничейный ответ
-    # ждёт, пока в чат уйдёт ответ идущего хода, иначе продолжение обгонит начало
-    _FOLLOWUP_GATES[chat_id] = threading.Event()
     if not running.inject(_SOFT_PREFIX + prompt_text):
-        _FOLLOWUP_GATES.pop(chat_id, None)
         return False
-    log(f"  мягкий досыл: сообщение дописано в идущий ход на чате {chat_id}")
-    # Acknowledgement belongs to the existing streamed answer, never a new message.
-    partial = _STREAM_PARTIAL.get(chat_id)
-    if partial is not None:
-        partial.append("➕")
+    log(f"  досыл: сообщение дописано в идущий ход на чате {chat_id}")
+    mover = _PANEL_MOVERS.get(chat_id)
+    if mover is not None:
+        try:
+            mover("➕ досланное взял в этот же ход")
+        except Exception as e:
+            log(f"  досыл: панель не переехала: {e}")
     return True
 
 
@@ -174,6 +182,43 @@ def pick_effort(prompt_text):
     keywords or long prompts (>600 chars)."""
     return "high"
 
+def _note_compact(ev, chat_id, holder):
+    """19.10.2026 (слово хозяина 23:35: «надо добавить сообщение, что идёт сжатие сессии…
+    сжатие закончено»). Автосжатие беседы движок объявляет событиями потока:
+    system/status со status="compacting" в начале и system/compact_boundary с цифрами
+    в конце (проверено пробой 19.10, Claude Code 2.1.288). Хозяин видит оба: одно сообщение,
+    которое по окончании правится на итог. holder = [message_id|None]."""
+    if chat_id is None or ev.get("type") != "system":
+        return
+    st = ev.get("subtype")
+    try:
+        if st == "status" and ev.get("status") == "compacting":
+            if holder[0] is None:
+                r = api("sendMessage", chat_id=chat_id,
+                        text="🗜 Беседа разрослась, идёт сжатие, это около минуты…")
+                holder[0] = ((r or {}).get("result") or {}).get("message_id") or 0
+            return
+        if st == "status" and ev.get("compact_result") not in (None, "success"):
+            text = "⚠️ Сжать беседу не вышло, продолжаю как есть."
+        elif st == "compact_boundary":
+            m = ev.get("compact_metadata") or {}
+            pre, post, dur = m.get("pre_tokens"), m.get("post_tokens"), m.get("duration_ms")
+            text = "✅ Сжатие закончено"
+            if pre and post:
+                text += f": {round(pre / 1000)} тыс. → {round(post / 1000)} тыс. токенов"
+            if dur:
+                text += f", {round(dur / 1000)} с"
+        else:
+            return
+        if holder[0]:
+            api("editMessageText", chat_id=chat_id, message_id=holder[0], text=text)
+        else:
+            api("sendMessage", chat_id=chat_id, text=text)
+        holder[0] = None
+    except Exception as e:
+        log(f"  compact notice err: {e}")
+
+
 def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False, engine_name=None, chat_id=None):
     """Run headless claude with stream-json output. Logs each tool_use as it streams.
     If status_chat_id is given, posts a live status message in TG and edits it as
@@ -234,9 +279,18 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
     _panel_mode = PROFILE.get("status_panel", True)
     _show_panel = bool(_panel_mode)
     _compact = _panel_mode == "compact"
+    panel_lock = threading.Lock()
+
     def update_status(force=False):
-        if not status_chat_id or not _show_panel or (not status_lines and (_compact or not streamed_text)):
+        # 22.10.2026: панель тикает всегда, а не с первого инструмента: холодный подъём
+        # беседы (до минуты) раньше стоял замёрзшим «0с принял, думаю…»
+        if not status_chat_id or not _show_panel:
             return
+        with panel_lock:
+            _update_status_locked(force)
+
+    def _update_status_locked(force):
+        _shown = streamed_text
         elapsed = int(time.time() - t_start)
         m, s = divmod(elapsed, 60)
         elapsed_str = f"{m}м {s}с" if m else f"{s}с"
@@ -245,7 +299,7 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
         hourglass = "⏳" if elapsed % 2 == 0 else "⌛"
         text = build_status_panel(hourglass, elapsed_str, current_action[0],
                                   [] if _compact else thinking_text, status_lines,
-                                  [] if _compact else streamed_text)
+                                  [] if _compact else _shown)
         now = time.time()
         # 2026-06-17: throttle 5.0 → 1.5с. На 5.0 текст и рассуждение прыгали раз в 5с —
         # выглядело как зависание. Telegram editMessageText держит ~1/сек/чат на один
@@ -279,13 +333,8 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
                     message_id=status_msg_id[0], text=strip_html(text),
                     reply_markup=panel_kb)
 
-    # 2026-06-17: догонка. Один ход на чат. Если замок занят (идёт прошлый ход) —
-    # прерываем тот ход protocol-interrupt'ом (процесс жив), ждём его чистого
-    # завершения, забираем замок. Резидента для interrupt берём из _RESIDENT
-    # напрямую; свежий rc фетчим уже под замком (ниже) — это переживает и случай,
-    # когда прошлый ход умер по СТОП и резидента надо пересоздать.
+    # Один ход на беседу. Замок занят (идёт ход) — сообщение досылается внутрь него.
     turn_lock = None
-    did_interrupt = False
     # 08.10.2026: ключ беседы. Без темы это status_chat_id, как было; в теме
     # (chat_id, тема): у каждой темы свой замок, резидент, СТОП и досыл.
     # 09.10.2026 (слово хозяина 12:40: «не должно быть бесхозных бесед, всё к чему-то
@@ -305,37 +354,27 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
                 # диалог хозяина, а вежливо ждёт замок. Хозяин главнее сторожа.
                 log(f"  bg-ход ждёт замок на чате {status_chat_id} (не прерываю)")
                 turn_lock.acquire()
-            elif _followup_mode() == "soft" and _soft_followup(ck, prompt_text):
-                # 25.09.2026 (слово хозяина 04:29): мягкий досыл. Идущий ход не прерываем,
-                # досланное уже внутри него; своего хода у этого сообщения нет.
+            elif _soft_followup(ck, prompt_text):
+                # Досыл (25.09.2026, единственный режим с 22.10.2026): идущий ход не
+                # прерываем, досланное уже внутри него; своего хода у сообщения нет.
                 return (_INTERRUPTED_SENTINEL, session_id, 0, 0, None)
             else:
-                _INTERRUPT_FLAGS[ck] = True
-                with _RESIDENT_LOCK:
-                    running = _RESIDENT.get(ck)
-                _dogonka_freed = threading.Event()
-                if running is not None:
-                    log(f"  догонка: прерываю текущий ход на чате {status_chat_id}")
-                    try:
-                        running.interrupt()
-                    except Exception as e:
-                        log(f"  interrupt() failed: {e}")
-                    # 2026-07-06 (по просьбе хозяина): страховка как у кнопки STOP — если мягкий
-                    # interrupt не отпустил замок за 4с (ход застрял в долгом вызове
-                    # инструмента/субагенте), добиваем kill'ом. Иначе досыл ждёт
-                    # замок бесконечно (инцидент 06.07: субагент в Reddit не прервать).
-                    def _dogonka_escalate(rc=running, cid=status_chat_id, freed=_dogonka_freed):
-                        if freed.wait(4.0):
-                            return
-                        try:
-                            rc.kill()
-                            log(f"  догонка escalate — interrupt не отпустил за 4с, killed чат {cid}")
-                        except Exception as e:
-                            log(f"  догонка escalate kill failed: {e}")
-                    threading.Thread(target=_dogonka_escalate, daemon=True).start()
-                turn_lock.acquire()  # ждём, пока прерванный ход освободит замок
-                _dogonka_freed.set()
-                did_interrupt = True
+                # ход как раз кончается: ждём его и отвечаем отдельным ходом
+                log(f"  досыл не влился (ход кончился), жду замок на чате {status_chat_id}")
+                turn_lock.acquire()
+    def move_panel_down(note=None):
+        """Досланное легло в чат под панелью: старую снимаем, новая встаёт ниже."""
+        with panel_lock:
+            old = status_msg_id[0]
+            status_msg_id[0] = None
+            last_panel[0] = ""
+            last_edit[0] = 0.0
+            if note:
+                status_lines.append(note)
+        if old is not None:
+            api("deleteMessage", chat_id=status_chat_id, message_id=old)
+        update_status(force=True)
+
     # Only the owner of the turn may publish a panel or replace the STOP buffer.
     if status_chat_id:
         _STREAM_PARTIAL[ck] = streamed_text  # для callback ⏹СТОП
@@ -348,14 +387,8 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
                 status_msg_id[0] = r["result"]["message_id"]
         except Exception as e:
             log(f"early-status post failed: {e}")
-
-    if did_interrupt:
-        prompt_text = (
-            "[Хозяин прервал твой предыдущий ответ и сразу дослал это сообщение. "
-            "То, что ты успел написать, заморожено в чате как есть (обрывком) — "
-            "повторять его не нужно. Ответь на это новое сообщение.]\n\n"
-            + prompt_text
-        )
+        if ck is not None:
+            _PANEL_MOVERS[ck] = move_panel_down
 
     def _settings_model():
         """Единая точка выбора модели/усилия — settings.json хозяина (поле профиля).
@@ -409,6 +442,8 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
             # «TG: <название темы>», а таймер, поставленный из темы, знает, куда
             # вернуться (BOT_CHAT_ID/BOT_THREAD_ID читает tools/bot-timer.py).
             _topic_kw = {}
+            if ck is not None and engine_name == "codex":
+                env_extra = {**env_extra, "BOT_CODEX_CONVERSATION": engine._key_str(ck)}
             _tid = ckey_topic(ck) if ck is not None else None
             if _tid:
                 env_extra = {**env_extra, "BOT_CHAT_ID": str(_key_chat), "BOT_THREAD_ID": str(_tid)}
@@ -418,7 +453,7 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
                 system_prompt=build_system_prompt(PROFILE, load_persona(PROFILE, log=log)),
                 model=_model,
                 effort=_effort,
-                cwd=str(VAULT),
+                cwd=_resident_cwd(ck),
                 resume_sid=session_id,
                 env_extra=env_extra,
                 disallowed_tools=DISALLOWED,
@@ -455,13 +490,22 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
     t_start = time.time()
     timed_out = False
     died_mid_turn = False
+    compact_msg = [None]   # сообщение «идёт сжатие» этого хода
     # 2026-05-18: тикер риалтайм-счётчика. update_status() сам по себе зовётся
     # только на события от claude — между ними может быть тишина 10+ сек,
     # и время "думаю…" замирает. Отдельный поток дёргает update_status каждые 1.2с.
     _ticker_stop = threading.Event()
+    _last_hour_notice = [0]
     def _ticker():
         while not _ticker_stop.wait(6.0):
             try:
+                # 11.11.2026, слово хозяина: часовой рубеж не завершает ход.
+                # Раз в целый час публикуем отдельный факт, затем продолжаем.
+                hours = int((time.time() - t_start) // 3600)
+                if status_chat_id and hours >= 1 and hours > _last_hour_notice[0]:
+                    _last_hour_notice[0] = hours
+                    api("sendMessage", chat_id=status_chat_id,
+                        text=f"⏳ Ход идёт уже {hours} ч, продолжаю. По часовому рубежу не останавливаю.")
                 update_status(force=True)
             except Exception:
                 pass
@@ -469,11 +513,13 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
     _ticker_thread.start()
     try:
         for ev in rc.send_and_collect(prompt_text, turn_timeout=CLAUDE_TIMEOUT):
-            if time.time() - t_start > CLAUDE_TIMEOUT:
+            if CLAUDE_TIMEOUT and time.time() - t_start > CLAUDE_TIMEOUT:
                 timed_out = True
                 rc.kill()
                 break
             etype = ev.get("type")
+            if etype == "system":
+                _note_compact(ev, _key_chat, compact_msg)
             if etype == "rate_limit_event":
                 # 08.10.2026: остаток подписки для полоски в пульте (meters.py)
                 meters.note_claude_limits(ev.get("rate_limit_info"))
@@ -587,6 +633,8 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
             pass
     finally:
         _ticker_stop.set()
+        if ck is not None and _PANEL_MOVERS.get(ck) is move_panel_down:
+            _PANEL_MOVERS.pop(ck, None)
         if status_chat_id:
             with _RUNNING_PROCS_LOCK:
                 if _RUNNING_PROCS.get(ck) is proc:
@@ -614,32 +662,6 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
             except RuntimeError:
                 pass
 
-    # 2026-06-17: этот ход прервали догонкой. Его error-result пустой — не шлём
-    # «(пусто)» в чат, удаляем его «думаю…» (у догонки своё), отдаём sentinel.
-    # pop() в условии всегда снимает флаг; подавляем ТОЛЬКО при is_error
-    # (если ход успел доехать до настоящего ответа за миг до interrupt — отдаём его).
-    if status_chat_id and _INTERRUPT_FLAGS.pop(ck, False) and result_is_error:
-        # 2026-07-05 (по просьбе хозяина): прерванный ответ БОЛЬШЕ НЕ выбрасываем. Замораживаем
-        # на месте, где прерывание настигло, и оставляем в чате обрывком.
-        # Новое (догоняющее) сообщение отвечается отдельным ходом.
-        partial = "".join(streamed_text)[chunk_flushed[0]:].strip()
-        if partial:
-            frozen = f"{partial}\n\n✂️ прервано"
-            # 2026-07-06 (по просьбе хозяина): НЕ пишем frozen в черновик — send_chunked ниже постит
-            # его настоящим сообщением, а двойная запись (черновик + реальное) давала
-            # задвоение (стрим-черновик живёт 30с и висел рядом с постом). Стрим-черновик
-            # сам гаснет, когда придёт реальное сообщение — как на обычном финале.
-            log(f"  ход прерван догонкой — заморожен partial ({len(partial)} симв, chat {status_chat_id})")
-            return (frozen, new_sid or session_id, 0, 0, status_msg_id[0])
-        # Текста ещё не было (прервали до первых слов) — тихо подавляем, как раньше.
-        log(f"  ход прерван догонкой — пустой результат подавлен (chat {status_chat_id})")
-        if status_msg_id[0] is not None:
-            try:
-                api("deleteMessage", chat_id=status_chat_id, message_id=status_msg_id[0])
-            except Exception:
-                pass
-        return (_INTERRUPTED_SENTINEL, new_sid or session_id, 0, 0, status_msg_id[0])
-
     # Если юзер нажал ⏹ СТОП — proc убит. Возвращаем то, что успело накопиться.
     if status_chat_id and _STOP_FLAGS.pop(ck, False):
         _STREAM_PARTIAL.pop(ck, None)
@@ -666,7 +688,7 @@ def call_claude(prompt_text, session_id=None, status_chat_id=None, bg_wait=False
 
     if timed_out:
         log(f"  timeout after {CLAUDE_TIMEOUT}s, tools={tool_count}, text_chars={text_chars}")
-        return (f"⏱ Ход прерван сторожем: либо шёл дольше {CLAUDE_TIMEOUT // 60} мин, либо молчал дольше 10 мин. Попробуй ещё раз или /new.", session_id, 0, 0, status_msg_id[0])
+        return ("⏱ Ход остановлен: процесс не выдавал ничего дольше 10 минут и, похоже, завис. Попробуй ещё раз или /new.", session_id, 0, 0, status_msg_id[0])
 
     if died_mid_turn and not reply:
         err = ("".join(stderr_buf))[:500]
@@ -736,6 +758,10 @@ def _reap_idle_residents(idle_sec, now=None):
             continue
         if now - seen < idle_sec:
             continue
+        with _RESIDENT_LOCK:
+            _rc0 = _RESIDENT.get(chat_id)
+        if _rc0 is not None and _has_bg_tasks(_rc0):
+            continue            # 22.10.2026: молчит, но крутит фоновые задачи — ждём их конца
         lock = _get_turn_lock(chat_id)
         if not lock.acquire(blocking=False):
             continue
@@ -760,47 +786,137 @@ def _reap_idle_residents(idle_sec, now=None):
 
 # ---------------------------------------------------------------------------
 # Потолок живых резидентов (08.10.2026, темы). С темами живых бесед у бота может
-# быть сколько угодно, а каждая держит свой `claude` на 270–350 МБ. Потолок из
-# профиля (max_residents, по умолчанию 4): новый резидент сверх него выселяет
-# самого давно молчащего. Занятых (идёт ход) не трогаем. Беседа не теряется:
-# sid лежит в sessions.json, следующий ход в той теме поднимет --resume.
+# быть сколько угодно, а каждая держит свой `claude` на 200–350 МБ.
+# 22.10.2026: главный сторож теперь память, а не штуки. Счёт «не больше 4» выселял
+# беседу посреди её фоновых задач (они умирали молча) при 8 ГБ свободных. Теперь:
+# свободной памяти меньше resident_mem_floor_mb → гасим самых давно молчащих, пока
+# не покроем нехватку. Занятых (идёт ход) не трогаем никогда, беседы с живыми
+# фоновыми задачами трогаем только когда больше гасить некого. max_residents > 0
+# в профиле по-прежнему работает как жёсткий счёт, по умолчанию он выключен.
+# Беседа не теряется: sid лежит в sessions.json, следующий ход поднимет --resume.
 
 def _max_residents():
     try:
-        return int(PROFILE.get("max_residents", 4) or 0)
+        return int(PROFILE.get("max_residents", 0) or 0)
     except (TypeError, ValueError):
-        return 4
+        return 0
+
+
+def _mem_floor_mb():
+    try:
+        return int(PROFILE.get("resident_mem_floor_mb", 1500) or 0)
+    except (TypeError, ValueError):
+        return 1500
+
+
+def _mem_available_mb():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return None
+
+
+def _children(pid):
+    out = []
+    try:
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            try:
+                with open(f"/proc/{pid}/task/{tid}/children") as f:
+                    out += [int(x) for x in f.read().split()]
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def _rc_pid(rc):
+    proc = getattr(rc, "proc", None)
+    return proc.pid if proc is not None else None
+
+
+def _has_bg_tasks(rc):
+    """Живые фоновые задачи у молчащего резидента: оболочки его Bash-инструмента
+    (в командной строке снимок shell-snapshots). Серверы MCP сюда не попадают."""
+    pid = _rc_pid(rc)
+    if not pid:
+        return False
+    for c in _children(pid):
+        try:
+            with open(f"/proc/{c}/cmdline", "rb") as f:
+                if b"shell-snapshots" in f.read():
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _rss_mb(pid):
+    total = 0
+    for p in [pid] + _children(pid):
+        try:
+            with open(f"/proc/{p}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        total += int(line.split()[1])
+                        break
+        except Exception:
+            pass
+    return total // 1024
+
+
+def _evict_one(k, why):
+    lock = _get_turn_lock(k)
+    if not lock.acquire(blocking=False):
+        return None            # там идёт ход — не трогаем
+    try:
+        with _RESIDENT_LOCK:
+            rc = _RESIDENT.pop(k, None)
+        _RESIDENT_SEEN.pop(k, None)
+    finally:
+        lock.release()
+    if rc is None:
+        return None
+    threading.Thread(target=rc.close, daemon=True).start()
+    log(f"{why}: закрыт резидент беседы {k}, следующий ход поднимет его с --resume")
+    return rc
 
 
 def _enforce_resident_cap(keep=None, cap=None):
-    """Выселить лишних живых резидентов по давности. Возвращает список ключей."""
+    """Выселить лишних живых резидентов. Возвращает список ключей."""
     cap = _max_residents() if cap is None else cap
-    if cap <= 0:
-        return []
+    floor = _mem_floor_mb()
     with _RESIDENT_LOCK:
-        alive = [k for k, rc in _RESIDENT.items() if rc.is_alive()]
-    excess = len(alive) - cap
-    if excess <= 0:
-        return []
-    order = sorted((k for k in alive if k != keep), key=lambda k: _RESIDENT_SEEN.get(k, 0))
+        alive = [(k, rc) for k, rc in _RESIDENT.items() if rc.is_alive()]
+    # Сначала без фоновых задач, внутри по давности последнего хода.
+    order = sorted(((k, rc) for k, rc in alive if k != keep),
+                   key=lambda kr: (_has_bg_tasks(kr[1]), _RESIDENT_SEEN.get(kr[0], 0)))
     evicted = []
-    for k in order:
-        if len(evicted) >= excess:
-            break
-        lock = _get_turn_lock(k)
-        if not lock.acquire(blocking=False):
-            continue            # там идёт ход — не трогаем
-        try:
-            with _RESIDENT_LOCK:
-                rc = _RESIDENT.pop(k, None)
-            _RESIDENT_SEEN.pop(k, None)
-        finally:
-            lock.release()
-        if rc is None:
-            continue
-        threading.Thread(target=rc.close, daemon=True).start()
-        evicted.append(k)
-        log(f"потолок резидентов ({cap}): закрыт резидент беседы {k}, следующий ход поднимет его с --resume")
+    if cap > 0:
+        excess = len(alive) - cap
+        for k, rc in list(order):
+            if len(evicted) >= excess:
+                break
+            if _evict_one(k, f"потолок резидентов ({cap})"):
+                evicted.append(k)
+        order = [(k, rc) for k, rc in order if k not in evicted]
+    avail = _mem_available_mb() if floor > 0 else None
+    if avail is not None and avail < floor:
+        need = floor - avail
+        freed = 0
+        for k, rc in order:
+            if freed >= need:
+                break
+            pid = _rc_pid(rc)
+            size = _rss_mb(pid) if pid else 0
+            bg = _has_bg_tasks(rc)
+            if _evict_one(k, f"сторож памяти (свободно {avail} МБ < {floor}){' ⚠️ с фоновыми задачами' if bg else ''}"):
+                evicted.append(k)
+                freed += size
     return evicted
 
 
@@ -811,15 +927,20 @@ def start_resident_reaper(idle_sec=None, period_sec=RESIDENT_REAP_PERIOD_SEC):
             idle_sec = int(PROFILE.get("resident_idle_sec", 600) or 0)
         except (TypeError, ValueError):
             idle_sec = 600
-    if idle_sec <= 0:
-        log("жнец резидентов выключен (resident_idle_sec ≤ 0)")
+    if idle_sec <= 0 and _mem_floor_mb() <= 0:
+        log("жнец резидентов и сторож памяти выключены")
         return None
+    if idle_sec <= 0:
+        log("жнец резидентов выключен (resident_idle_sec ≤ 0), сторож памяти работает")
 
     def _loop():
         while True:
             time.sleep(period_sec)
             try:
-                _reap_idle_residents(idle_sec)
+                if idle_sec > 0:
+                    _reap_idle_residents(idle_sec)
+                # 22.10.2026: сторож памяти раз в обход, а не только при новом резиденте
+                _enforce_resident_cap()
             except Exception as e:
                 log(f"жнец: проход упал: {e}")
 

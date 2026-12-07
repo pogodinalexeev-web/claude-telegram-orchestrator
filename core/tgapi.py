@@ -82,7 +82,27 @@ def http_error_desc(e):
         return f"HTTP {getattr(e, 'code', '?')}"
 
 
+# 21.10.2026 (слово хозяина: «только при 429 отправку ответа ждать, сколько сказал
+# телеграм, и повторять, пусть будет 5 раз»): финальный ответ пропал в заторе,
+# когда три беседы одной группы разом правили панели. Повторяем только отправки,
+# правки панелей (editMessageText) не повторяем.
+_RETRY_429_TIMES = 5
+
+
 def _api_call(method, params):
+    for attempt in range(_RETRY_429_TIMES + 1):
+        res = _api_call_once(method, params)
+        if (res.get("error_code") == 429 and method.startswith("send")
+                and attempt < _RETRY_429_TIMES):
+            wait = int(res.get("retry_after") or 5) + 1
+            log(f"api {method}: 429, жду {wait}с, повтор {attempt + 1}/{_RETRY_429_TIMES}")
+            time.sleep(wait)
+            continue
+        return res
+    return res
+
+
+def _api_call_once(method, params):
     data = urllib.parse.urlencode(
         {k: v for k, v in params.items() if v is not None}
     ).encode()
@@ -103,7 +123,8 @@ def _api_call(method, params):
         if not any(x in desc for x in _BENIGN_API_ERRORS):
             log(f"api {method} error: {desc}")
         return {"ok": False, "description": desc,
-                "error_code": body.get("error_code", e.code)}
+                "error_code": body.get("error_code", e.code),
+                "retry_after": (body.get("parameters") or {}).get("retry_after")}
     except Exception as e:
         log(f"api {method} error: {e}")
         return {"ok": False, "description": str(e)}
@@ -510,17 +531,12 @@ def send_chunked(chat_id, text, confirm=False, choices=None, dig=False, with_men
         is_last = (i == len(chunks) - 1)
         markup = last_markup if is_last else None
         log(f"SEND-TRACE  chunk[{i}/{len(chunks)}] {len(chunk)} chars, markup={bool(markup)}")
-        # Fix Bug2: edit status message into first chunk instead of sending new.
-        if i == 0 and edit_first_msg_id is not None:
-            res = api("editMessageText", chat_id=chat_id, message_id=edit_first_msg_id,
-                      text=chunk, parse_mode="HTML", reply_markup=markup,
-                      disable_web_page_preview="true")
-            if res.get("ok"):
-                if is_last:
-                    last_msg_id = edit_first_msg_id
-                continue
-            # Edit failed (deleted/rate-limited) → fall through to sendMessage
-            log(f"editMessageText status→final failed: {res.get('description','?')[:120]}, falling back to send")
+        # 20.10.2026 (слово хозяина 22:13 «Да»): финал больше НЕ вписывается правкой
+        # в панель «думаю…». Панель стоит там, где начался ход, а за ход под неё
+        # падают фото (модель шлёт их curl'ом мимо бота, бот их не видит), голосовые
+        # и досылы. Правка без звука оставалась наверху, и ответ «пропадал» (21:20 и
+        # 21:58, ходы по 20 и 11 минут). Теперь финал всегда новым сообщением внизу,
+        # панель удаляется после успешной отправки первого куска.
         res = api("sendMessage", chat_id=chat_id, text=chunk,
                   parse_mode="HTML", reply_markup=markup,
                   disable_web_page_preview="true")
@@ -528,6 +544,12 @@ def send_chunked(chat_id, text, confirm=False, choices=None, dig=False, with_men
             log(f"HTML send failed, falling back to plain: {res.get('description','?')[:120]}")
             res = api("sendMessage", chat_id=chat_id, text=strip_html(chunk),
                       reply_markup=markup, disable_web_page_preview="true")
+        if res.get("ok") and edit_first_msg_id is not None:
+            try:
+                api("deleteMessage", chat_id=chat_id, message_id=edit_first_msg_id)
+            except Exception:
+                pass
+            edit_first_msg_id = None
         if is_last and res.get("ok"):
             last_msg_id = res.get("result", {}).get("message_id")
     if with_menu and last_msg_id is not None:

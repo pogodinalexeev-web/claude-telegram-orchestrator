@@ -22,7 +22,7 @@ pool.
 
 - **One agent per chat, kept warm** — the ~6-second cold start is paid once, not on
   every message. Idle residents are reaped; the thread survives via session resume.
-- **A shared core, several owners.** 18 modules, ~8,900 lines, zero personal values
+- **A shared core, several owners.** 21 modules, ~9,900 lines, zero personal values
   inside — a new owner is a config file, not a fork. Enforced by a test that sweeps
   every module for names, home paths and chat ids.
 - **Semantic search over a personal knowledge base** in **0.1–0.8s**, locally, with
@@ -75,7 +75,7 @@ flowchart LR
 | File / folder | What it is |
 | --- | --- |
 | `bot.py` | A **minimal** orchestrator (~150 lines) — the core loop in its clearest form: long-poll, one resident per chat, stream the reply back. Start reading here. |
-| `core/` | The **production core**: 18 modules, shared by every owner on the machine. Entry point `tg-bot.py`, then `intake` → `turn` → `claude_run`. See [`core/ARCHITECTURE.md`](core/ARCHITECTURE.md). |
+| `core/` | The **production core**: 21 modules, shared by every owner on the machine. Entry point `tg-bot.py`, then `intake` → `turn` → `claude_run`. See [`core/ARCHITECTURE.md`](core/ARCHITECTURE.md). |
 | `vault_rag/` | The semantic search engine — hybrid (vector + full-text), local, GPU-free, with a warm daemon serving several vaults at once. ([how and why](docs/rag-search.md)) |
 | `deploy/` | systemd unit, the sync package, a full profile example. |
 | `docs/` | Deep dives: [search](docs/rag-search.md), [sync](docs/sync.md), [bring-your-own voice keys](docs/voice-keys.md). |
@@ -244,7 +244,7 @@ Six-core box, 12 GB RAM; vault of ~1,700 notes / 39,000 chunks.
 | Search daemon serving all owners | 0.9–1.5 GB |
 | Same, old scheme: one daemon per owner | 1.2–1.5 GB **each** |
 | Appending to a 256 KB journal | 1 chunk re-embedded, was 110 |
-| Core size | 18 modules, ~8,900 lines |
+| Core size | 21 modules, ~9,900 lines |
 
 ## Tech stack
 

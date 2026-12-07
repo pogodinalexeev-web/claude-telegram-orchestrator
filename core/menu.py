@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 
 from botctx import (
-    API, PROFILE, VAULT, log, _MENU_ROW, _brief_active_msg, _brief_level, ckey,
+    API, CACHE_DIR, PROFILE, VAULT, log, _MENU_ROW, _brief_active_msg, _brief_level, ckey,
 )
 from tgapi import api, md_to_html, send_chunked, _strip_active_keyboard
 
@@ -174,10 +174,67 @@ def _shorten(s, limit=140):
     return cut + "…"
 
 
+def _menu_extra():
+    """20.10.2026 (слово хозяина «давай попробуем»): дополнительные кнопки главного меню.
+    Включаются файлом <cache_dir>/menu-extra.json, у кого его нет, меню прежнее:
+    {"newtopic": true, "limits": true, "say": [{"text": "🗜 сжать", "msg": "/compact"}],
+     "links": [{"text": "🏗 Элит", "url": "ссылка на тред вида t.me/c/<чат>/<тред>"}]}"""
+    try:
+        return json.loads((CACHE_DIR / "menu-extra.json").read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+
+
+def _extra_rows():
+    ex = _menu_extra()
+    rows, top = [], []
+    if ex.get("newtopic"):
+        top.append({"text": "➕ новый тред", "callback_data": "newtopic"})
+    if ex.get("limits"):
+        top.append({"text": "📊 лимиты", "callback_data": "f:limits"})
+    if top:
+        rows.append(top)
+    # кнопки-реплики: жмёшь, и боту уходит заготовленная фраза, как будто её написал хозяин
+    says = [s for s in (ex.get("say") or []) if s.get("text") and s.get("msg")]
+    for i in range(0, len(says), 2):
+        rows.append([{"text": s["text"], "callback_data": f"f:say{i + j}"}
+                     for j, s in enumerate(says[i:i + 2])])
+    links = [l for l in (ex.get("links") or []) if l.get("text") and l.get("url")]
+    for i in range(0, len(links), 3):
+        rows.append([{"text": l["text"], "url": l["url"]} for l in links[i:i + 3]])
+    return rows
+
+
+def _limits_text(chat_id):
+    from datetime import datetime
+    import meters
+    from botctx import MSK
+    snap = meters.snapshot(chat_id)
+    cl = snap.get("claude") or {}
+
+    def line(name, w):
+        if not w:
+            return f"{name}: нет данных"
+        used = int(round((w.get("used") or 0) * 100))
+        res = w.get("resets")
+        when = datetime.fromtimestamp(res, MSK).strftime("%d.%m %H:%M") if res else "?"
+        return f"{name}: израсходовано {used}%, обнулится {when}"
+
+    out = ["📊 *Лимиты подписки*", "", line("окно 5 часов", cl.get("five_hour")),
+           line("неделя", cl.get("seven_day"))]
+    ctx = snap.get("ctx")
+    if ctx and ctx.get("window"):
+        out.append(f"эта беседа: {int(ctx['tokens'] / 1000)} тыс. из {int(ctx['window'] / 1000)} тыс.")
+    at = snap.get("claude_at")
+    if at:
+        out += ["", "замер " + datetime.fromtimestamp(at, MSK).strftime("%d.%m %H:%M")]
+    return "\n".join(out)
+
+
 def _kb_root():
     # у нового хозяина проектов в профиле нет — кнопку «проекты» не показываем,
     # иначе она ведёт в пустоту (канарейка 19.08)
-    rows = []
+    rows = _extra_rows()
     if PROFILE["menu_projects"]:
         rows.append([{"text": "📂 проекты", "callback_data": "nav:projects"}])
     return {"inline_keyboard": rows + [
@@ -425,6 +482,23 @@ def handle_brief_file_callback(chat_id, uid, data):
             rel_path, label = "Tasks/ideas.md", "Tasks/ideas.md"
         elif key == "inbox":
             rel_path, label = "inbox.md", "inbox.md"
+        elif key == "limits":
+            back_btn = {"text": "⬅ назад", "callback_data": "nav:root"}
+            nav_rows = [[back_btn, _MENU_ROW[0]]] if PROFILE.get("menu_enabled", True) else [[back_btn]]
+            send_chunked(chat_id, _limits_text(chat_id), menu_rows=nav_rows)
+            return
+        elif key.startswith("say") and key[3:].isdigit():
+            says = [s for s in (_menu_extra().get("say") or []) if s.get("text") and s.get("msg")]
+            i = int(key[3:])
+            if i >= len(says):
+                return
+            if says[i]["msg"].strip() == "/compact":
+                from turn import do_compact
+                do_compact(uid, chat_id)
+            else:
+                _run_turn(uid, chat_id, says[i]["msg"], source="callback",
+                          summary_text=f"[{says[i]['text']}]")
+            return
         elif key == "daily":
             _run_turn(uid, chat_id, "/daily-prep",
                       source="callback", summary_text="[📅 daily]")

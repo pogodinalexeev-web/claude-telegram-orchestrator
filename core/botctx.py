@@ -83,7 +83,11 @@ ALBUM_BUFFER_SEC = 2.0          # buffer media_group_id messages for this many s
 BURST_BUFFER_SEC = 0.8          # debounce: glue messages from same (uid,chat) arriving within this window into one prompt
 MSK = timezone(timedelta(hours=PROFILE["tz_offset_hours"]))
 CLAUDE_BIN = PROFILE["claude_bin"]
-CLAUDE_TIMEOUT = 3600  # seconds — no hard cap for long tasks; status msg shows elapsed time
+# A running turn has no wall-clock cap.  The live panel keeps showing elapsed
+# time, and claude_run posts a real progress message on every whole hour.
+# A genuinely stuck process is still covered by ResidentClaude's separate
+# silence watchdog.
+CLAUDE_TIMEOUT = 0
 TG_CHUNK = 4000
 STATUS_PANEL_MIN_INTERVAL_SEC = 2.5  # реже — «зависло», чаще — Telegram шлёт 429
 SESSION_TTL_HOURS = 6
@@ -186,21 +190,13 @@ _STOP_FLAGS = {}
 _STOP_POSTED = {}
 # chat_id → ссылка на streamed_text текущего хода, чтобы callback ⏹СТОП собрал партиал.
 _STREAM_PARTIAL = {}
-# 25.09.2026, мягкий досыл: chat_id → Event «ответ идущего хода уже в чате». Ничейный ход
-# с продолжением ждёт его, чтобы не обогнать начало ответа.
-_FOLLOWUP_GATES = {}
 
-# 2026-06-17: «догонка». Один ход на чат в момент времени — замок на chat_id.
-# Если приходит новое сообщение пока идёт ход, оно НЕ ждёт молча (старый Popen-режим
-# так делал и копил конфликт каналов), а прерывает текущий ход protocol-interrupt'ом
-# (процесс жив, история цела), забирает замок и запускает новый ход с пометкой,
-# что предыдущий ответ был прерван — модель сворачивает оба сообщения в один ответ.
+# Один ход на беседу в момент времени — замок на ключ беседы. Сообщение, пришедшее
+# посреди хода, досылается внутрь него (claude_run._soft_followup); прерывание
+# догонкой убрано 22.10.2026 по слову хозяина стенда: «только досыл, не через стоп».
 _TURN_LOCKS = {}
 _TURN_LOCKS_GUARD = threading.Lock()
-# chat_id → True если идущий ход прерван догонкой. Прерванный ход видит флаг +
-# error-result и ПОДАВЛЯЕТ свой пустой ответ (не шлёт «(пусто)» в чат).
-_INTERRUPT_FLAGS = {}
-# sentinel в reply: call_claude вернул подавленный прерванный ход — process_user_text
+# sentinel в reply: сообщение ушло досылом или ход снят ⏹СТОП — process_user_text
 # не постит ничего и не трогает сессию.
 _INTERRUPTED_SENTINEL = "\x00INTERRUPTED\x00"
 
@@ -336,6 +332,78 @@ def remember_topic_title(chat_id, thread_id, title):
         rec = d.setdefault(f"{chat_id}:t{int(thread_id)}", {})
         rec["title"] = title.strip()[:120]
         _topics_save(d)
+
+
+# 21.10.2026 (слово хозяина «любое обращение… видно из какой это беседы»): названия групп
+# в <cache>/chats.json, строка [БЕСЕДА] в каждом ходе и карта бесед в системном промпте.
+CHATS_FILE = CACHE_DIR / "chats.json"
+
+
+def remember_chat_title(chat_id, title):
+    title = (title or "").strip()[:120]
+    if not title or not chat_id:
+        return
+    with _TOPICS_LOCK:
+        try:
+            d = json.loads(CHATS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            d = {}
+        if d.get(str(chat_id)) == title:
+            return
+        d[str(chat_id)] = title
+        tmp = CHATS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(CHATS_FILE)
+
+
+def chat_title(chat_id):
+    try:
+        return json.loads(CHATS_FILE.read_text(encoding="utf-8")).get(str(chat_id))
+    except Exception:
+        return None
+
+
+def place_line(chat_id):
+    """[БЕСЕДА] где идёт этот ход: личка или группа, тема, ключ беседы."""
+    if chat_id is None:
+        return ""
+    try:
+        neg = int(chat_id) < 0
+    except (TypeError, ValueError):
+        return ""
+    tid = topic_of(chat_id)
+    where = (f"группа «{chat_title(chat_id) or '?'}» ({chat_id})" if neg else f"личка ({chat_id})")
+    topic = (f" · тема «{topic_label(chat_id, tid)}» #{tid}" if tid
+             else (" · общая лента группы" if neg else " · общий поток"))
+    return f"[БЕСЕДА] {where}{topic} · ключ {tkey(chat_id, chat_id)}\n"
+
+
+def conversations_map(limit=40):
+    """Карта бесед бота из его кэша: группы с темами, затем темы лички с названием."""
+    topics = _topics_load()
+    try:
+        titles = json.loads(CHATS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        titles = {}
+    groups, dm = {}, []
+    for k, rec in topics.items():
+        chat, _, t = k.partition(":t")
+        if not t.isdigit():
+            continue
+        name = (rec or {}).get("title") or f"тема {t}"
+        if chat.startswith("-"):
+            groups.setdefault(chat, []).append((int(t), name))
+        elif name != "New Thread" and (rec or {}).get("sessions"):
+            dm.append((int(t), name))
+    for chat in titles:
+        groups.setdefault(chat, [])
+    lines = []
+    for chat, ts in sorted(groups.items()):
+        tl = ", ".join(f"«{n}» #{t}" for t, n in sorted(ts)) or "тем не видел"
+        lines.append(f"- группа «{titles.get(chat, '?')}» {chat}: {tl}")
+    if dm:
+        lines.append("- личка, темы: " + ", ".join(f"«{n}» #{t}" for t, n in sorted(dm)[-limit:]))
+    return "\n".join(lines)
 
 
 def note_topic_session(chat_id, thread_id, sid):

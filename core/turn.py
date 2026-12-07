@@ -24,7 +24,7 @@ from botctx import (
     MSK, PENDING_CAL_TTL_SEC, PENDING_SEND_TTL_SEC, PROFILE,
     VAULT, log,
     _INTERRUPTED_SENTINEL, _RESIDENT, _RESIDENT_LOCK, _STOP_FLAGS, _STOP_POSTED,
-    _FOLLOWUP_GATES, carry, ckey, note_topic_session, tkey, topic_of,
+    carry, ckey, note_topic_session, tkey, topic_of, place_line, conversations_map,
 )
 import botext
 import engine
@@ -58,16 +58,8 @@ from voice import send_voice_reply
 
 
 def _dispatch_stray_turn(uid, chat_id, events):
-    """Ничейный ход в чат. Если это продолжение из мягкого досыла, сперва ждём,
-    пока в чат уйдёт ответ хода, в который его дослали (иначе хвост обгонит начало).
-    Ждём в своём потоке: читатель резидента блокировать нельзя."""
-    gate = _FOLLOWUP_GATES.pop(ckey(chat_id), None)
-    if gate is not None and not gate.is_set():
-        def _later():
-            gate.wait(180)
-            _dispatch_stray_now(uid, chat_id, events)
-        threading.Thread(target=carry(_later), daemon=True).start()
-        return
+    """Ничейный ход (будильник фоновой задачи) — в чат сразу. Ворота досыла убраны
+    22.10.2026: досланное теперь всегда часть идущего хода, ничейным не бывает."""
     _dispatch_stray_now(uid, chat_id, events)
 
 
@@ -114,7 +106,8 @@ def _dispatch_stray_now(uid, chat_id, events):
     log(f"stray-turn flush → chat={chat_id}, {len(text)} chars")
     try:
         cleaned, bg_spec = parse_bg_task_marker(text)
-        cleaned = extract_and_send_images(chat_id, cleaned)
+        _media_q = []  # 05.12.2026: вложения после текста
+        cleaned = extract_and_send_images(chat_id, cleaned, defer=_media_q)
         # кнопочные/служебные маркеры вне обычного тракта не сработают — глушим строки
         _svc = ("__WROTE__", "__TASK__", "__CHOICES__", "__AFFIRM__", "__DIG__", "__TTS__")
         cleaned = "\n".join(
@@ -123,6 +116,8 @@ def _dispatch_stray_now(uid, chat_id, events):
         ).strip()
         if cleaned:
             send_chunked(chat_id, cleaned)
+        for _send_media in _media_q:
+            _send_media()
         if bg_spec:
             log(f"  __BG_TASK__ принят из stray-хода: {bg_spec['label']!r}")
             threading.Thread(target=carry(_run_bg_task), args=(uid, chat_id, bg_spec), daemon=True).start()
@@ -145,8 +140,11 @@ def _run_bg_task(uid, chat_id, spec):
     timed_out = False
     try:
         p = subprocess.run(
-            cmd, shell=True, executable="/bin/bash", cwd=str(VAULT),
-            env={**os.environ, "HOME": PROFILE["home"]},
+            # 05.12.2026: работник фоновых задач из профиля (bg_worker_user/bg_worker_cmd),
+            # иначе соседний бот гонял бы команды под owner с доступом к хранилищу хозяина.
+            ["/usr/bin/sudo", "-n", "-H", "-u", PROFILE.get("bg_worker_user", "owner"), "--",
+             PROFILE.get("bg_worker_cmd", "/usr/local/libexec/owner-worker-command"), cmd],
+            cwd=str(VAULT),
             capture_output=True, text=True, timeout=timeout,
         )
         rc = p.returncode
@@ -222,7 +220,7 @@ def reset_key(uid, chat_id):
 def process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_text=None, _bg=False):
     """Ход с закреплённым движком (08.10.2026, engine.py): флажок решается один раз
     в начале хода, файл бесед до конца хода берётся от этого движка."""
-    eng, eng_note, eng_hint = engine.begin_turn()
+    eng, eng_note, eng_hint = engine.begin_turn(ckey(chat_id))
     engine.pin(eng)
     try:
         return _process_user_text(uid, chat_id, full, msg_id=msg_id, source=source,
@@ -244,7 +242,7 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
     session_key = _session_key(uid, chat_id)
     # 08.10.2026: ожидания (календарь, отправка) у каждой темы свои; без темы ключ = uid, как было
     pend_key = tkey(uid, chat_id)
-    if msg_id is not None:
+    if msg_id is not None and PROFILE.get("eyes_reaction", False):
         api("setMessageReaction", chat_id=chat_id, message_id=msg_id,
             reaction=json.dumps([{"type": "emoji", "emoji": "👀"}]))
 
@@ -267,16 +265,26 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
     nav_prefix = _nav_state_line(chat_id)
     if nav_prefix:
         full_with_pending = nav_prefix + "\n" + full_with_pending
+    _place = place_line(chat_id)
+    if _place:
+        full_with_pending = _place + full_with_pending
 
     sid, invalidation, _saved_head = get_session(session_key)
+    if not sid:
+        # 21.10.2026: новая беседа видит карту всех бесед бота (группы, темы)
+        try:
+            _cmap = conversations_map()
+        except Exception:
+            _cmap = ""
+        if _cmap:
+            full_with_pending = "[КАРТА БЕСЕД] твои группы и темы на старте этой беседы:\n" + _cmap + "\n\n" + full_with_pending
     if invalidation == "vault_changed":
         _diff = significant_diff(_saved_head, vault_head())
         log(f"rules changed for uid={uid}: diff={len(_diff)} chars, session kept (no restart)")
         # 23.09.2026: уведомление «Правила обновились» шлётся только при rules_update_notice=true
         # (по умолчанию); у ботов отдела выключено, в группе это мусор. diff уходит модели всегда.
-        if PROFILE.get("rules_update_notice", True):
-            api("sendMessage", chat_id=chat_id,
-                text="🔄 Правила обновились — донёс изменения без перезапуска сессии.")
+        # 18.10.2026: сообщение «🔄 Правила обновились» в чат убрано из ядра (слово хозяина:
+        # «Это сообщение из ядра убирая»). Выключатель rules_update_notice больше ничего не делает.
         if _diff:
             full_with_pending = (
                 "[СИСТЕМА: твои файлы-правила (CLAUDE.md / Self/ / навыки / команды) изменились "
@@ -354,8 +362,8 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
 
     if _eng_hint:
         prompt_for_claude = _eng_hint + prompt_for_claude
-    if engine.current() == "codex" and not sid:
-        prompt_for_claude = engine.CODEX_INTRO + prompt_for_claude
+    if not sid:
+        prompt_for_claude = engine.intro_for(engine.current()) + prompt_for_claude
     eng_lines = [_eng_note] if _eng_note else []
     log(f"→ {engine.current()} (uid={uid}, src={source}, session={sid or 'new'}, {len(full)} chars)")
 
@@ -368,9 +376,15 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
         reply, new_sid, used_tokens, ctx_tokens, _status_mid = call_claude(prompt_for_claude, sid, status_chat_id=_status_chat, bg_wait=_bg, chat_id=chat_id)
         # 08.10.2026, слово хозяина: Клод упёрся в лимит → этот же ход отвечает Кодекс,
         # и до сброса лимита бот сидит на Кодексе. Кодекса нет у бота — всё как было.
-        _until = engine.limit_until(reply) if engine.current() == "claude" and engine.codex_available() else None
+        _until = _outage = None
+        # 02.11.2026, слово хозяина: переключатель выключается в профиле limit_fallback_codex=false.
+        if engine.current() == "claude" and engine.codex_available() and PROFILE.get("limit_fallback_codex", True):
+            _until = engine.limit_until(reply)
+            if not _until:
+                # 21.10.2026: блокировка аккаунта или мёртвый вход, тоже на Кодекс.
+                _until = _outage = engine.outage_until(reply)
         if _until:
-            log(f"  claude limit: {reply.strip()[:120]!r} → Кодекс до {engine.fmt_hhmm(_until)}")
+            log(f"  claude {'outage' if _outage else 'limit'}: {reply.strip()[:120]!r} → Кодекс до {engine.fmt_hhmm(_until)}")
             if new_sid and new_sid != sid:
                 set_session(session_key, new_sid, add_tokens=used_tokens)
             if _status_mid is not None and _status_chat is not None:
@@ -378,18 +392,19 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
                     api("deleteMessage", chat_id=_status_chat, message_id=_status_mid)
                 except Exception:
                     pass
-            engine.set_engine("codex", until=_until, reason="limit")
+            engine.set_engine("codex", until=_until, reason="outage" if _outage else "limit")
             engine.pin("codex")
             sid, _, _ = get_session(session_key)
-            eng_lines.append(f"⚡ Клод упёрся в лимит до {engine.fmt_hhmm(_until)}, отвечает Кодекс.")
+            eng_lines.append(f"⚡ Клода не пускает ({reply.strip()[:60]}), отвечает Кодекс. Снова попробую Клода в {engine.fmt_hhmm(_until)}." if _outage
+                             else f"⚡ Клод упёрся в лимит до {engine.fmt_hhmm(_until)}, отвечает Кодекс.")
             reply, new_sid, used_tokens, ctx_tokens, _status_mid = call_claude(
-                (prompt_for_claude if sid else engine.CODEX_INTRO + prompt_for_claude),
+                (prompt_for_claude if sid else engine.intro_for("codex") + prompt_for_claude),
                 sid, status_chat_id=_status_chat, bg_wait=_bg, engine_name="codex", chat_id=chat_id)
     dt = time.time() - t0
-    # 2026-06-17: ход был прерван догонкой — его пустой ответ подавлен в call_claude.
-    # Ничего не постим, сессию/коммит не трогаем (догонка делает свой полный цикл).
+    # Сообщение ушло досылом в идущий ход (или ход снят ⏹СТОП и финал уже в чате):
+    # своего ответа нет, сессию и коммит ведёт тот ход.
     if reply == _INTERRUPTED_SENTINEL:
-        log(f"← claude ({dt:.1f}s) прерван догонкой (uid={uid}) — подавлено")
+        log(f"← claude ({dt:.1f}s) досыл в идущий ход / стоп (uid={uid}), своего ответа нет")
         return ""
     log(f"← claude ({dt:.1f}s, {len(reply)} chars, session={new_sid}, ctx={used_tokens})")
     reply = botext.apply_point("on_reply", reply, _ectx, log)
@@ -540,7 +555,10 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
         note_topic_session(chat_id, topic_of(chat_id), new_sid)
 
     count = get_msg_count(session_key)
-    if count >= COMPACT_FIRST_AT and (count - COMPACT_FIRST_AT) % COMPACT_REPEAT == 0:
+    # 19.10.2026: при включённом автосжатии (autoCompactEnabled) беседа жмётся сама и бот
+    # об этом пишет, напоминание «/compact» тогда только сбивает: человек жмёт руками то, что и так случится само.
+    if (count >= COMPACT_FIRST_AT and (count - COMPACT_FIRST_AT) % COMPACT_REPEAT == 0
+            and not _autocompact_on()):
         # раньше шло отдельным сообщением и сыпалось в группы; теперь в том же подвале
         save_lines.append(f"⚠️ {count} сообщений в сессии: /compact чтобы сжать или /new чтобы начать заново")
     session_total = get_total_tokens(session_key)
@@ -553,11 +571,11 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
 
     # Inline images first — strip image paths BEFORE wrapping in status/ctx headers.
     # Иначе при ответе одними путями под фото оставались только заголовки. (2026-05-15)
-    reply = extract_and_send_images(chat_id, reply)
-    reply = extract_and_send_documents(chat_id, reply)
-    _doc_fails = pop_doc_failures(chat_id)
-    if _doc_fails and source != "docfail":
-        threading.Thread(target=carry(_doc_fail_followup), args=(uid, chat_id, _doc_fails), daemon=True).start()
+    # 05.12.2026: вложения после текста (слово хозяина 12:46 «сначала ролики присылает, а потом сообщения
+    # от нейронки… поменять местами»): пути вырезаем сейчас, а сами файлы шлём после текста
+    _media_q = []
+    reply = extract_and_send_images(chat_id, reply, defer=_media_q)
+    reply = extract_and_send_documents(chat_id, reply, defer=_media_q)
 
     status_block_parts = list(eng_lines)
     if attachment_status:
@@ -568,6 +586,10 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
         reply = ("\n".join(status_block_parts) + "\n\n" + reply).strip()
     # одинокая «·» от Stop-крюка могла стоять перед маркерами и пережить срез выше
     reply = re.sub(r"(?m)^[ \t]*·[ \t]*\n?", "", reply).strip()
+    # 18.10.2026: «кончается на вопрос?» смотрим ДО подвала 💾, иначе подвал съедает «?» и ✅ не ставится
+    # 19.10.2026: предложенное событие календаря всегда с ✅, без оглядки на «?» в конце (слово хозяина «да» 15:21)
+    # 28.11.2026, слово хозяина: как у соседнего бота 26.11, «?» сам ✅ не ставит; галочка только по __AFFIRM__ (ниже) или для календаря
+    ask_confirm = bool(cal_propose)
     if save_lines:
         reply = (reply + "\n\n" + "\n".join("> " + x for x in [SAVE_FOOTER_HEAD] + save_lines)).strip()
 
@@ -603,28 +625,50 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
         _choices = choices_labels
         # дефолтная лупа, если модель не поставила ни одной своей кнопки
         # 23.09.2026 (слово хозяина «лупу убери вообще»): dig_button=false в профиле глушит и маркер модели, и авто-лупу
-        want_dig = bool(PROFILE.get("dig_button", True)) and (want_dig or auto_dig(reply, _choices, want_affirm, want_dig))
+        want_dig = bool(PROFILE.get("dig_button", False)) and (want_dig or auto_dig(reply, _choices, want_affirm or ask_confirm, want_dig))
         if voice_reply:
             ok = send_voice_reply(chat_id, reply, voice=voice_name, engine=voice_engine)
-            if not ok:
+            # 20.10.2026: черновик хода (панель с ⏹СТОП и сырым __TTS__) при голосе висел в чате;
+            # текстовый ответ его переписывает, голосовой теперь убирает, а при сбое голоса переписывает запасным текстом
+            if ok:
+                if _status_mid is not None and _status_chat is not None:
+                    try:
+                        api("deleteMessage", chat_id=_status_chat, message_id=_status_mid)
+                    except Exception as e:
+                        log(f"voice: draft delete err: {e}")
+            else:
                 send_chunked(chat_id, "⚠️ Голос не синтезировался, отдаю текстом:\n\n" + reply,
-                             confirm=want_affirm or needs_confirm(reply), choices=_choices, dig=want_dig)
+                             confirm=want_affirm or ask_confirm, choices=_choices, dig=want_dig,
+                             edit_first_msg_id=_status_mid)
         else:
-            send_chunked(chat_id, reply, confirm=want_affirm or needs_confirm(reply), choices=_choices, dig=want_dig,
+            send_chunked(chat_id, reply, confirm=want_affirm or ask_confirm, choices=_choices, dig=want_dig,
                          edit_first_msg_id=_status_mid)
 
     # 2026-06-19: модель попросила фоновую задачу — поднимаем поток-сторож. Он
     # дождётся конца команды и заведёт отдельный ход с результатом (Design B).
+    # 03.12.2026 (хозяин: «исправь себе, этот разговор уже был», обещано 30.11): ответ из одной «·»
+    # после среза пуст, send_chunked не зовётся и панель «думаю…» с ⏹СТОП висела в чате как зависший ход.
+    # Пустой ответ = панель убираем.
+    if skip_send and _status_mid is not None and _status_chat is not None:
+        try:
+            api("deleteMessage", chat_id=_status_chat, message_id=_status_mid)
+        except Exception as e:
+            log(f"empty reply: panel delete err: {e}")
+
+    for _send_media in _media_q:
+        try:
+            _send_media()
+        except Exception as e:
+            log(f"media after text err: {e}")
+    _doc_fails = pop_doc_failures(chat_id)
+    if _doc_fails and source != "docfail":
+        threading.Thread(target=carry(_doc_fail_followup), args=(uid, chat_id, _doc_fails), daemon=True).start()
+
     if bg_spec:
         log(f"  __BG_TASK__ принят (uid={uid}): {bg_spec['label']!r} timeout={bg_spec['timeout']}s")
         threading.Thread(
             target=carry(_run_bg_task), args=(uid, chat_id, bg_spec), daemon=True
         ).start()
-
-    # 25.09.2026, мягкий досыл: ответ хода в чате — продолжение из досланного можно отпускать
-    _gate = _FOLLOWUP_GATES.get(ckey(chat_id))
-    if _gate is not None:
-        _gate.set()
 
     s_summary = ((summary_text if summary_text is not None else full)[:50] or "msg").replace("\n", " ")
 
@@ -643,6 +687,15 @@ def _process_user_text(uid, chat_id, full, *, msg_id=None, source="tg", summary_
         update_vault_head(session_key)
 
     return reply
+
+def _autocompact_on():
+    """Включено ли у пользователя бота автосжатие бесед (~/.claude/settings.json)."""
+    try:
+        cfg = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        return bool(cfg.get("autoCompactEnabled"))
+    except Exception:
+        return False
+
 
 def do_compact(uid, chat_id):
     engine.pin(engine.stored())

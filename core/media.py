@@ -131,7 +131,7 @@ def api_send_photo(chat_id, path, caption=None, method="sendPhoto", field="photo
         return {"ok": False}
 
 
-def extract_and_send_images(chat_id, reply):
+def extract_and_send_images(chat_id, reply, defer=None):
     log(f"SEND-TRACE extract_and_send_images entry, reply_len={len(reply or '')}")
     """Pull image paths out of reply, send each via sendPhoto, return cleaned reply.
 
@@ -157,13 +157,25 @@ def extract_and_send_images(chat_id, reply):
         if resolved.stat().st_size > _TG_PHOTO_MAX_BYTES:
             log(f"inline-img skip (>10MB): {resolved}")
             return False
-        if resolved.suffix.lower() == ".gif":
-            res = api_send_photo(chat_id, str(resolved), caption=caption, method="sendAnimation", field="animation")
-        else:
-            res = api_send_photo(chat_id, str(resolved), caption=caption)
-        if res.get("ok"):
+        # 05.12.2026: вложения после текста (слово хозяина): при defer=[] картинка встаёт в очередь,
+        # ход шлёт её после текста; провал тогда отдельной строкой, путь из текста уже вырезан
+        def _go(resolved=resolved, caption=caption, raw_path=raw_path, late=defer is not None):
+            if resolved.suffix.lower() == ".gif":
+                res = api_send_photo(chat_id, str(resolved), caption=caption, method="sendAnimation", field="animation")
+            else:
+                res = api_send_photo(chat_id, str(resolved), caption=caption)
+            if res.get("ok"):
+                log(f"inline-img sent: {resolved.name}")
+                return True
+            if late:
+                api("sendMessage", chat_id=chat_id, text=f"⚠️ картинка не отправилась, лежит тут: {raw_path.strip()}")
+            return False
+        if defer is not None:
+            defer.append(_go)
             sent.add(raw_path)
-            log(f"inline-img sent: {resolved.name}")
+            return True
+        if _go():
+            sent.add(raw_path)
             return True
         return False
 
@@ -194,7 +206,7 @@ _INLINE_DOC_BARE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-_TG_DOC_MAX_BYTES = 50 * 1024 * 1024
+_TG_DOC_MAX_BYTES = 2000 * 1024 * 1024
 
 
 def api_send_document(chat_id, path, caption=None, thread_id=_PINNED):
@@ -202,8 +214,7 @@ def api_send_document(chat_id, path, caption=None, thread_id=_PINNED):
     tid = topic_of(chat_id) if thread_id is _PINNED else thread_id
     boundary = "----telegrambot" + uuid.uuid4().hex
     try:
-        with open(path, "rb") as f:
-            file_bytes = f.read()
+        file_size = Path(path).stat().st_size
     except Exception as e:
         log(f"send_document open {path}: {e}")
         return {"ok": False}
@@ -222,19 +233,28 @@ def api_send_document(chat_id, path, caption=None, thread_id=_PINNED):
         f'Content-Disposition: form-data; name="document"; filename="{fname}"\r\n'
         f"Content-Type: application/octet-stream\r\n\r\n".encode()
     )
-    body.append(file_bytes)
-    body.append(b"\r\n")
-    body.append(f"--{boundary}--\r\n".encode())
-    data = b"".join(body)
+    header = b"".join(body)
+    footer = b"\r\n" + f"--{boundary}--\r\n".encode()
+    content_length = len(header) + file_size + len(footer)
+    def _document_payload():
+        yield header
+        with open(path, "rb") as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        yield footer
     # 24.09.2026 (слово хозяина): выгрузка на 37 МБ с соседней машины упала «write operation timed out»
     # на жёстких 120 с, ядро промолчало, в чате остался голый путь. Теперь таймаут растёт
     # с размером (60 с + 8 с на МБ, это ~125 КБ/с худшего канала) и есть вторая попытка.
-    mb = len(data) / (1024 * 1024)
+    mb = file_size / (1024 * 1024)
     tmo = int(60 + 8 * mb)
     last_err = ""
     for attempt in (1, 2):
-        req = urllib.request.Request(f"{API}/sendDocument", data=data)
+        req = urllib.request.Request(f"{API}/sendDocument", data=_document_payload())
         req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        req.add_header("Content-Length", str(content_length))
         t0 = time.time()
         try:
             with urllib.request.urlopen(req, timeout=tmo) as r:
@@ -274,7 +294,7 @@ def pop_doc_failures(chat_id):
         return _DOC_FAILS.pop(ckey(chat_id), [])
 
 
-def extract_and_send_documents(chat_id, reply):
+def extract_and_send_documents(chat_id, reply, defer=None):
     """Pull document paths out of reply, send each via sendDocument, return cleaned reply."""
     if not reply:
         return reply
@@ -304,16 +324,27 @@ def extract_and_send_documents(chat_id, reply):
             log(f"inline-doc skip (>50MB): {cand}")
             _note_doc_failure(chat_id, cand, size_mb, "больше 50 МБ, Telegram такой не пропустит")
             return False
-        # гифки из Telegram приходят .mp4; из папки «гифки» шлём их анимацией, а не файлом (24.09.2026)
-        if cand.suffix.lower() == ".mp4" and "гифк" in str(cand).lower():
-            res = api_send_photo(chat_id, str(cand), method="sendAnimation", field="animation")
-        else:
-            res = api_send_document(chat_id, str(cand))
-        if res.get("ok"):
+        # 05.12.2026: вложения после текста: документ тоже в очередь при defer=[]
+        def _go(cand=cand, size_mb=size_mb, raw_path=raw_path, late=defer is not None):
+            # гифки из Telegram приходят .mp4; из папки «гифки» шлём их анимацией, а не файлом (24.09.2026)
+            if cand.suffix.lower() == ".mp4" and "гифк" in str(cand).lower():
+                res = api_send_photo(chat_id, str(cand), method="sendAnimation", field="animation")
+            else:
+                res = api_send_document(chat_id, str(cand))
+            if res.get("ok"):
+                log(f"inline-doc sent: {cand.name}")
+                return True
+            _note_doc_failure(chat_id, cand, size_mb, res.get("error") or "неизвестная ошибка")
+            if late:
+                api("sendMessage", chat_id=chat_id, text=f"⚠️ файл не отправился, лежит тут: {raw_path.strip()}")
+            return False
+        if defer is not None:
+            defer.append(_go)
             sent.add(raw_path)
-            log(f"inline-doc sent: {cand.name}")
             return True
-        _note_doc_failure(chat_id, cand, size_mb, res.get("error") or "неизвестная ошибка")
+        if _go():
+            sent.add(raw_path)
+            return True
         return False
 
     def _bare_sub(m):

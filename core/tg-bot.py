@@ -68,7 +68,7 @@ from botctx import (  # noqa: F401  (сквозной ре-экспорт для
     API, FILE_API, _CONFIRM_KEYBOARD, _MENU_ROW, _STOP_KEYBOARD, _NO_KEYBOARD,
     _RUNNING_PROCS, _RUNNING_PROCS_LOCK, _RESIDENT, _RESIDENT_LOCK,
     _STOP_FLAGS, _STOP_POSTED, _STREAM_PARTIAL, _TURN_LOCKS, _TURN_LOCKS_GUARD,
-    _INTERRUPT_FLAGS, _INTERRUPTED_SENTINEL, _get_turn_lock, _album_lock,
+    _INTERRUPTED_SENTINEL, _get_turn_lock, _album_lock,
     _album_buffers, _burst_lock, _burst_buffers, _brief_active_msg,
     _brief_level, carry, ckey, in_topic, msg_topic,
 )
@@ -93,6 +93,7 @@ from prompt import (  # noqa: F401  (сквозной ре-экспорт для
 
 
 
+import newtopic  # 19.10.2026: кнопка «новый тред»
 import pult  # 08.10.2026: пульт движка, модели и усилия
 from menu import set_turn_runner
 from menu import (  # noqa: F401  (сквозной ре-экспорт для остатка ядра)
@@ -270,11 +271,48 @@ def _handle_callback(cq):
     chat_id = (msg.get("chat") or {}).get("id")
     msg_id = msg.get("message_id")
     uid = (cq.get("from") or {}).get("id")
+    if data.startswith("pult:") and pult.scoped_profile() and uid != allowlist_owner():
+        api("answerCallbackQuery", callback_query_id=cq_id, text="Пульт доступен хозяину бота")
+        return
+    if data.startswith("q:"):
+        # 04.12.2026, слово хозяина: «когда я нажимаю откликнуться, это не сразу тебе идёт сигнал,
+        # а он просто где-то копится». Кнопка q:<очередь>:<метка> молча пишет строку в
+        # ~/.cache/claude-tg/queues/<очередь>.jsonl, хода модели нет, кнопка меняется на «✓».
+        if (load_allowlist() and uid not in load_allowlist()) or not chat_id:
+            api("answerCallbackQuery", callback_query_id=cq_id)
+            return
+        _, qname, label = (data.split(":", 2) + ["", ""])[:3]
+        qname = "".join(ch for ch in qname if ch.isalnum() or ch in "-_") or "misc"
+        qdir = Path.home() / ".cache" / "claude-tg" / "queues"
+        qdir.mkdir(parents=True, exist_ok=True)
+        rec = {"ts": time.strftime("%Y-%m-%d %H:%M"), "label": label, "chat": chat_id, "msg": msg_id,
+               "text": (msg.get("caption") or msg.get("text") or "")[:300]}
+        with open(qdir / f"{qname}.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        api("answerCallbackQuery", callback_query_id=cq_id, text="Добавил в список")
+        kb = (msg.get("reply_markup") or {}).get("inline_keyboard") or []
+        for row in kb:
+            for b in row:
+                if b.get("callback_data") == data:
+                    b["text"], b["callback_data"] = "✓ В списке", "q-done"
+        if msg_id is not None and kb:
+            try:
+                api("editMessageReplyMarkup", chat_id=chat_id, message_id=msg_id,
+                    reply_markup=json.dumps({"inline_keyboard": kb}, ensure_ascii=False))
+            except Exception as e:
+                log(f"queue button relabel: {e}")
+        return
     api("answerCallbackQuery", callback_query_id=cq_id)
+    if data == "q-done":
+        return
     if not (chat_id and uid):
         return
     allow = load_allowlist()
     if allow and uid not in allow:
+        return
+    if data == newtopic.CALLBACK:
+        # 19.10.2026: кнопка закрепа «➕ новый тред». Клавиатуру закрепа не снимаем.
+        newtopic.create(chat_id)
         return
     # Universal: the message we clicked from must always lose its keyboard.
     # (Covers buttons posted by external scripts the bot doesn't track.)
@@ -347,12 +385,13 @@ def _handle_callback(cq):
         # 08.10.2026: пульт движка, модели и усилия (pult.py). Хода модели не заводит,
         # перерисовывает то же сообщение (клавиатуру выше уже сняли, ставим заново).
         try:
-            if pult.apply(data):
-                _pt, _pk = pult.render()
+            _scope = ckey(chat_id) if pult.scoped_profile() else None
+            if pult.apply(data, _scope):
+                _pt, _pk = pult.render(_scope)
                 api("editMessageText", chat_id=chat_id, message_id=msg_id, text=_pt,
                     reply_markup=json.dumps(_pk))
             else:
-                _eng, _m, _e = pult.state()
+                _eng, _m, _e = pult.state(_scope)
                 api("editMessageText", chat_id=chat_id, message_id=msg_id,
                     text=f"🎛 {pult.ENGINE_RU[_eng]}, {pult.model_label(_eng, _m)}, "
                          f"усилие {pult.EFFORT_RU.get(_e, _e)}. Пульт: /model")
@@ -635,12 +674,16 @@ class PultHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             n = int(self.headers.get("Content-Length", 0) or 0)
-            if n > 16384:
+            if n > 1048576:  # 19.10.2026: было 16 КБ, сохранение документа из «Показа» не влезало
                 raise ValueError("too big")
             body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError("not an object")
-            code, payload = pult.webapp_api(body, TOKEN, load_allowlist())
+            # 21.10.2026: пульт только хозяину. Allowlist пускает друзей поговорить с ботом,
+            # а пульт меняет модель и движок и показывает метрики хозяина (слово хозяина после
+            # того, как чужой человек нашёл бота поиском и открыл пульт).
+            _owner = allowlist_owner()
+            code, payload = pult.webapp_api(body, TOKEN, {_owner} if _owner else set())
         except Exception as e:
             code, payload = 400, {"ok": False, "error": f"bad request: {e}"}
         self._out(code, json.dumps(payload, ensure_ascii=False).encode(),
@@ -662,9 +705,15 @@ def start_pult_server():
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log(f"pult endpoint: http://{PULT_HOST}:{PULT_PORT} → {PULT_URL}")
     try:
-        res = api("setChatMenuButton", menu_button=json.dumps(
-            {"type": "web_app", "text": "Пульт", "web_app": {"url": PULT_URL}}))
-        log(f"setChatMenuButton: {res}")
+        # 21.10.2026: кнопка «Пульт» только в личке хозяина, у всех остальных обычное меню команд.
+        # Раньше ставилась всем: чужой, нашедший бота поиском, видел кнопку и оболочку пульта.
+        res = api("setChatMenuButton", menu_button=json.dumps({"type": "commands"}))
+        log(f"setChatMenuButton default: {res}")
+        owner = allowlist_owner()
+        if owner:
+            res = api("setChatMenuButton", chat_id=owner, menu_button=json.dumps(
+                {"type": "web_app", "text": "Пульт", "web_app": {"url": PULT_URL}}))
+            log(f"setChatMenuButton owner {owner}: {res}")
     except Exception as e:
         log(f"setChatMenuButton error: {e}")
 
@@ -721,10 +770,15 @@ def main():
                                 pass
                     threading.Thread(target=_dispatch, daemon=True).start()
                 elif "callback_query" in upd:
-                    try:
-                        handle_callback(upd["callback_query"])
-                    except Exception as e:
-                        log(f"handle_callback error: {e}")
+                    # 22.10.2026: кнопка, запускающая ход, разбиралась прямо в цикле приёма, и
+                    # весь бот 5,5 минуты не принимал сообщений ни из одного чата (кнопка «да»
+                    # в «Издательстве» 14:15–14:20). Теперь, как сообщения, в своём потоке.
+                    def _dispatch_cb(cq=upd["callback_query"]):
+                        try:
+                            handle_callback(cq)
+                        except Exception as e:
+                            log(f"handle_callback error: {e}")
+                    threading.Thread(target=_dispatch_cb, daemon=True).start()
                 save_offset(offset)
         except urllib.error.URLError as e:
             log(f"network: {e}; retry in 10s")

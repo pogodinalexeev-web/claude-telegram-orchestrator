@@ -116,12 +116,12 @@ class Profile:
     rag_sock: str = ""
     chatlog_script: str = ""
     persona_path: str = ""      # ⊘ vault/Self/tg-persona.md
-    self_code_path: str = "/opt/claude-tg/tg-bot.py"   # чем бот отвечает «где мой код»
+    self_code_path: str = "/opt/tg-bot/tg-bot.py"   # чем бот отвечает «где мой код»
     # Карта стенда для нового Клода: слои, четыре корня, розетки, синхронизация.
     # Промпт даёт на неё ССЫЛКУ, а не содержимое — читать по нужде, а не тащить
     # семь килобайт в каждый ход. Файл лежит рядом с ядром и правится вместе с
     # ним: устаревшая карта хуже отсутствующей, по ней уверенно идут не туда.
-    architecture_doc: str = "/opt/claude-tg/ARCHITECTURE.md"
+    architecture_doc: str = "/opt/tg-bot/ARCHITECTURE.md"
     # Папка своих обработчиков хозяина (см. botext.py). Пусто — считается от
     # хранилища: <vault>/.claude/bot-ext. Ядро зовёт оттуда on_prompt/on_reply.
     # Включателя нет сознательно: папка лежит в хранилище хозяина, её наличие
@@ -168,18 +168,32 @@ class Profile:
     resident_idle_sec: int = 600
     # 08.10.2026, темы: потолок одновременно живых резидентов на бота. Лишний гасится
     # по давности последнего хода, беседа продолжается с --resume. 0 = без потолка.
-    max_residents: int = 4
+    # 22.10.2026: по умолчанию 0. Счёт штуками выселял беседы с живыми фоновыми
+    # задачами при 8 ГБ свободной памяти; теперь выселяет только сторож памяти ниже.
+    max_residents: int = 0
+    # 22.10.2026: сторож памяти. Свободной памяти на сервере (MemAvailable) меньше
+    # этого числа МБ: гасим самых давно молчащих резидентов без фоновых задач,
+    # пока не освободим нехватку. 0 = сторож выключен.
+    resident_mem_floor_mb: int = 1500
     # 23.09.2026: в группе даже хозяин зовёт бота только @упоминанием или ответом (бот отдела)
     group_mention_only: bool = False
-    ctx_header: bool = True         # 23.09.2026: шапка «(ctx 42.5k)» над каждым ответом; для ботов отдела выключается
+    ctx_header: bool = False        # 23.09.2026: шапка «(ctx 42.5k)» над каждым ответом; для ботов отдела выключается
     dm_uid_prefix: bool = False     # 23.09.2026: в личке шапка [личка: Имя (uid=…)] перед текстом; для ботов отдела
+    limit_fallback_codex: bool = True  # 02.11.2026: false = Клод в лимите не уходит сам на Кодекс
     group_status_panel: bool = False  # 23.09.2026: панель «принял, думаю…» со СТОП и в группах (бот отдела один в группе, дублей от чужих ботов нет)
     status_panel: object = True      # 24.09.2026: панель «принял, думаю…» со СТОП и поток текста в ней; False = без панели, ответ одним куском; "compact" = панель со СТОП и свёрнутыми вызовами, без потока текста (бот отдела, слово хозяина 16:15)
     spin_emoji_id: str = ""          # 09.10.2026: живая звёздочка Claude на панели (custom emoji из своего набора эмодзи); первый номер звёздочка, дальше крабы; раз в 30 с жребий, все значки на равных; пусто = пульс обычными эмодзи. Ставить только боту, чей владелец с Premium
     group_reply_counts: bool = True    # 23.09.2026: ответ на сообщение бота в группе = обращение; у бота отдела False, зовут только @именем
     group_allowlist_strict: bool = False  # 23.09.2026: в группе чужой uid не пускать даже по @упоминанию (бот отдела)
     group_context_lines: int = 0      # 23.09.2026: сколько последних сообщений группы подкладывать модели при обращении (0 = не вести журнал)
-    dig_button: bool = True          # 23.09.2026: кнопка лупы 🔎 под ответом (маркер __DIG__ и авто-лупа на длинных ответах); у бота отдела выключена
+    topic_mute: dict = field(default_factory=dict)  # 22.10.2026: {"<chat_id>": [темы]}: в этих темах бот молчит совсем, даже на @упоминание; там отвечает другой агент (сосед-агент в «Личном», слово хозяина: «в этой подбеседе… отвечал не ты, а сосед-агент»)
+    topic_mention_only: dict = field(default_factory=dict)  # 14.11.2026: {"<chat_id>": [темы]}: хозяин зовёт бота только отдельным @упоминанием; реплай без тэга не считается
+    topic_bind: dict = field(default_factory=dict)  # 21.10.2026: {"<chat_id>": <тема>}: в этой группе бот слышит только свою тему, а в ней людей из allowlist без @упоминания (группа «Сервер», слово хозяина: «в каждой теме кто-то один только отвечает»)
+    bg_worker_user: str = "owner"  # 05.12.2026: под кем фоновые задачи __BG_TASK__ (у соседнего бота свой пользователь)
+    bg_worker_cmd: str = "/usr/local/libexec/owner-worker-command"
+    topic_workspace: dict = field(default_factory=dict)  # {"<chat_id>:t<тема>": "/abs/path"}: отдельная рабочая папка резидента темы
+    eyes_reaction: bool = False      # 22.10.2026 слово хозяина: «сделай так, чтобы глазки не ставились в беседах»; 👀 на входящее
+    dig_button: bool = False         # 21.10.2026: выключена у всех по слову хозяина «лупу бесячую тоже у всех убери»; 23.09.2026: кнопка лупы 🔎 под ответом (маркер __DIG__ и авто-лупа на длинных ответах); у бота отдела выключена
     rules_update_notice: bool = True  # 24.09.2026: сообщение «🔄 Правила обновились» в чат; у ботов отдела выключено
     router_unit: object = None      # имя юнита для метрики, None → не собирать
     xdg_runtime_dir: str = ""       # ⊘ /run/user/<uid системного пользователя>
@@ -206,7 +220,7 @@ class Profile:
     menu_hidden_at_top: set = field(default_factory=set)
     # Кнопочное меню (/menu, клавиатура задач/идей/inbox) и список команд «/».
     # False: /menu отвечает одной строкой, в Telegram регистрируется только /new.
-    menu_enabled: bool = True
+    menu_enabled: bool = False  # 21.10.2026 слово хозяина: домик убран у всех
 
     # --- служебное, в json не пишется ---
     user: str = ""
@@ -491,12 +505,13 @@ _TYPES = {
     "owner_name": str, "owner_alias": str, "owner_alias_gen": str,
     "owner_alias_dat": str, "bot_username": str, "tz_label": str, "home": str, "vault": str,
     "tz_iana": str, "local_api_container": str, "pult_host": str, "pult_url": str,
-    "git_remote": str, "git_branch": str, "max_residents": int,
+    "git_remote": str, "git_branch": str, "max_residents": int, "resident_mem_floor_mb": int,
     "architecture_doc": str,
+    "bg_worker_user": str, "bg_worker_cmd": str,
     "ext_dir": str,
     "root_method": str, "menu_enabled": bool,
-    "group_reply_counts": bool, "group_allowlist_strict": bool, "group_context_lines": int, "dig_button": bool, "rules_update_notice": bool,
-    "features": dict, "menu_subprojects": dict, "inject_chats": dict,
+    "group_reply_counts": bool, "group_allowlist_strict": bool, "group_context_lines": int, "dig_button": bool, "eyes_reaction": bool, "rules_update_notice": bool,
+    "features": dict, "topic_bind": dict, "topic_mute": dict, "topic_mention_only": dict, "menu_subprojects": dict, "inject_chats": dict,
     "neighbor_bots": list, "menu_projects": list, "menu_categories": list,
     "menu_hidden_at_top": list, "contact_examples": list,
 }

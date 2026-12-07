@@ -79,9 +79,20 @@ class ResidentClaude:
         self._consumer_active = False
         self._turn_open = False          # читатель сейчас внутри ничейного хода
         self._stray_buf: list = []
-        self._results_left = 0           # сколько result ещё ждёт консюмер (хвост ничейного + свой)
         self._last_line_at = time.time()
         self.on_stray = None             # callback(list_of_events) — ставит бот
+        # 22.10.2026 (слово хозяина стенда 15:42–15:45: «убери все костыли… только досыл»): счёт
+        # сообщений. Движок с --replay-user-messages возвращает каждое наше сообщение
+        # эхом (isReplay) в тот момент, когда берёт его в работу. Разговор кончился,
+        # когда пришёл result и все записанные нами сообщения (первое + досланные)
+        # уже подтверждены. Ни таймеров ожидания, ни «чужих» ходов.
+        self.replay = False              # движок подтверждает сообщения эхом
+        self._state = threading.Lock()   # счёт и флаг консюмера меняются только под ним
+        self._written = 0                # сколько наших сообщений записано в этом разговоре
+        self._acked = 0                  # сколько из них движок подтвердил
+        self._results = 0                # result-ов в разговоре (для движка без эха)
+        self._results_need = 1
+        self._end_on_result = False      # ⏹СТОП: разговор кончается на ближайшем result
 
     def _build_cmd(self) -> list:
         cmd = [
@@ -92,6 +103,15 @@ class ResidentClaude:
             "--effort", self.effort,
             "--verbose",
             "--include-partial-messages",
+        ]
+        # Клод отдаёт эхо сам флагом CLI. Codex bridge с 11.11.2026 синтезирует
+        # такое же user/isReplay после принятого turn/start или turn/steer.
+        engine = getattr(self, "engine", "claude")
+        native_replay = engine == "claude"
+        self.replay = native_replay or engine in ("codex", "api")
+        if native_replay:
+            cmd += ["--replay-user-messages"]
+        cmd += [
             "--append-system-prompt", self.system_prompt,
             "--permission-mode", self.permission_mode,
         ]
@@ -150,45 +170,51 @@ class ResidentClaude:
                 continue
             if ev.get("type") == "system" and ev.get("subtype") == "init":
                 self.session_id = ev.get("session_id") or self.session_id
-            if self._consumer_active and self._q is not None:
-                self._q.put(ev)
-                # 25.09.2026, мягкий досыл: сообщение, досланное во время финального
-                # текста, claude ставит СЛЕДУЮЩИМ ходом сразу за result. Консюмер гасит
-                # флаг только когда генератор закроют, и первые события того хода
-                # проваливались в очередь мёртвого консюмера. Теперь читатель сам
-                # отключает консюмера на его последнем result: дальше всё ничейное.
-                if ev.get("type") == "result":
-                    self._results_left -= 1
-                    if self._results_left <= 0:
-                        self._consumer_active = False
-            else:
-                # 25.09.2026: ход считается начатым только по событию модели. Раньше
-                # флаг ставило ЛЮБОЕ событие между ходами (служебный шум без result),
-                # флаг залипал, и следующий нормальный ход целиком уходил в «ничейные»:
-                # ответ хозяину терялся, в чат шла одна последняя реплика, бот висел
-                # до ⏹СТОП (инцидент 00:45–00:49, голосовое про трубу).
-                etype = ev.get("type")
-                if etype in ("assistant", "stream_event", "user"):
-                    self._turn_open = True
-                elif not self._turn_open and etype != "result":
-                    try:
-                        import sys as _s
-                        print(f"[resident] idle event без хода: type={etype} "
-                              f"subtype={ev.get('subtype')}", file=_s.stderr, flush=True)
-                    except Exception:
-                        pass
-                self._stray_buf.append(ev)
-                if ev.get("type") == "result":
-                    self._turn_open = False
-                    if ev.get("session_id"):
-                        self.session_id = ev["session_id"]
-                    buf, self._stray_buf = self._stray_buf, []
-                    cb = self.on_stray
-                    if cb:
+            etype = ev.get("type")
+            stray_done = None
+            with self._state:
+                q = self._q if self._consumer_active else None
+                if q is not None:
+                    if etype == "user" and ev.get("isReplay"):
+                        self._acked += 1
+                    elif etype == "result":
+                        self._results += 1
+                        if self.replay:
+                            done = self._end_on_result or self._acked >= self._written
+                        else:
+                            done = self._end_on_result or self._results >= self._results_need
+                        if done:
+                            # консюмера гасит сам читатель: всё, что придёт после, ничейное
+                            self._consumer_active = False
+                            ev = {**ev, "_burst_end": True}
+                else:
+                    # 25.09.2026: ход считается начатым только по событию модели. Раньше
+                    # флаг ставило ЛЮБОЕ событие между ходами (служебный шум без result),
+                    # флаг залипал, и следующий нормальный ход целиком уходил в «ничейные».
+                    if etype in ("assistant", "stream_event", "user"):
+                        self._turn_open = True
+                    elif not self._turn_open and etype != "result":
                         try:
-                            cb(buf)
+                            import sys as _s
+                            print(f"[resident] idle event без хода: type={etype} "
+                                  f"subtype={ev.get('subtype')}", file=_s.stderr, flush=True)
                         except Exception:
                             pass
+                    self._stray_buf.append(ev)
+                    if etype == "result":
+                        self._turn_open = False
+                        if ev.get("session_id"):
+                            self.session_id = ev["session_id"]
+                        stray_done, self._stray_buf = self._stray_buf, []
+            if q is not None:
+                q.put(ev)
+            elif stray_done is not None:
+                cb = self.on_stray
+                if cb:
+                    try:
+                        cb(stray_done)
+                    except Exception:
+                        pass
 
     def is_alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -196,37 +222,39 @@ class ResidentClaude:
     def send_and_collect(
         self,
         text: str,
-        turn_timeout: float = 3600.0,
+        turn_timeout: float = 0.0,
         silence_timeout: float = 600.0,
     ) -> Iterator[dict]:
         """Шлёт user-message и yield-ит JSON-события до строки type=result.
         Не thread-safe: один турн в один момент времени.
 
-        Сторож (watchdog) в отдельном потоке убивает процесс, если ход висит
-        дольше turn_timeout ИЛИ молчит (ни байта на stdout) дольше silence_timeout.
+        Сторож (watchdog) в отдельном потоке убивает процесс, только если тот
+        молчит (ни байта на stdout) дольше silence_timeout. Нулевой
+        turn_timeout отключает старый часовой рубеж; положительное значение
+        оставлено для адресных тестов и специальных вызовов.
         Без сторожа таймаут не срабатывал: голый readline() блокирующий, и пока
         claude молчит (застрял в зависшем вызове инструмента), цикл не доходит до
         проверки времени — бот сидел немой до самого конца часового лимита."""
         if not self.is_alive():
             raise RuntimeError("claude process not alive")
 
-        # Хвост ничейного хода, идущего прямо сейчас: его события придут в нашу
-        # очередь первыми — их нельзя выдать как ответ на НАШ prompt. Помечаем и
-        # доотдаём через on_stray, ответ хозяину начинается со СЛЕДУЮЩЕГО result.
-        self._q = queue.Queue()
-        pending_stray = 1 if self._turn_open else 0
-        stray_prefix: list = []
-        if pending_stray:
-            stray_prefix, self._stray_buf = self._stray_buf, []
-        else:
-            self._stray_buf = []   # служебный шум между ходами, ход не открывал
-        self._results_left = pending_stray + 1
-        self._consumer_active = True
-
+        # Ничейный ход, идущий прямо сейчас (будильник фоновой задачи), становится
+        # частью нашего разговора: его начало отдаём первым, наше сообщение движок
+        # вольёт в него или возьмёт следом, счёт сообщений покажет, где конец.
+        q = queue.Queue()
         msg = {"type": "user", "message": {"role": "user", "content": text}}
-        with self._lock:
-            self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
-            self.proc.stdin.flush()
+        with self._state:
+            prefix = self._stray_buf if self._turn_open else []
+            self._stray_buf = []
+            self._results_need = 2 if self._turn_open else 1
+            self._turn_open = False
+            self._written, self._acked, self._results = 1, 0, 0
+            self._end_on_result = False
+            self._q = q
+            self._consumer_active = True
+            with self._lock:
+                self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                self.proc.stdin.flush()
 
         t0 = time.time()
         # Сброс отметки тишины (26.08.2026, инцидент «дневной брифинг умер за 3 минуты»):
@@ -240,7 +268,8 @@ class ResidentClaude:
         def _watchdog():
             while not stop_watchdog.wait(5.0):
                 now = time.time()
-                if now - t0 > turn_timeout or now - self._last_line_at > silence_timeout:
+                if ((turn_timeout and now - t0 > turn_timeout)
+                        or now - self._last_line_at > silence_timeout):
                     # убиваем процесс: stdout закроется, читатель положит None
                     self.kill()
                     return
@@ -248,13 +277,28 @@ class ResidentClaude:
         wd = threading.Thread(target=_watchdog, daemon=True)
         wd.start()
 
+        # Страховка на случай, если движок не подтвердил досланное эхом (не должно
+        # быть, но висеть 10 минут до сторожа хуже): после result тишина 30 с, конец.
+        UNACKED_GRACE = 30.0
+        after_result = None
         try:
+            for ev in prefix:
+                yield ev
             while True:
                 try:
-                    ev = self._q.get(timeout=1.0)
+                    ev = q.get(timeout=1.0)
                 except queue.Empty:
+                    if after_result is not None and time.time() - after_result > UNACKED_GRACE:
+                        try:
+                            import sys as _s
+                            print(f"[resident] result без эха досланного {UNACKED_GRACE:.0f} с, "
+                                  f"разговор закрыт ({self._acked}/{self._written})",
+                                  file=_s.stderr, flush=True)
+                        except Exception:
+                            pass
+                        return
                     if self.proc.poll() is not None:
-                        if time.time() - t0 > turn_timeout:
+                        if turn_timeout and time.time() - t0 > turn_timeout:
                             raise TimeoutError(f"turn exceeded {turn_timeout}s")
                         if time.time() - self._last_line_at > silence_timeout:
                             raise TimeoutError(f"no output for {silence_timeout}s (stuck)")
@@ -262,59 +306,56 @@ class ResidentClaude:
                     continue
                 if ev is None:
                     # читатель сообщил: процесс умер
-                    if time.time() - t0 > turn_timeout:
+                    if turn_timeout and time.time() - t0 > turn_timeout:
                         raise TimeoutError(f"turn exceeded {turn_timeout}s")
                     if time.time() - self._last_line_at > silence_timeout:
                         raise TimeoutError(f"no output for {silence_timeout}s (stuck)")
                     raise RuntimeError("claude died mid-turn")
-                if pending_stray:
-                    stray_prefix.append(ev)
-                    if ev.get("type") == "result":
-                        pending_stray -= 1
-                        cb = self.on_stray
-                        if cb:
-                            try:
-                                cb(stray_prefix)
-                            except Exception:
-                                pass
-                        stray_prefix = []
-                    continue
+                burst_end = ev.pop("_burst_end", False)
+                after_result = time.time() if ev.get("type") == "result" else None
                 yield ev
-                if ev.get("type") == "result":
-                    if ev.get("session_id"):
-                        self.session_id = ev["session_id"]
+                if ev.get("type") == "result" and ev.get("session_id"):
+                    self.session_id = ev["session_id"]
+                if burst_end:
                     return
         finally:
             stop_watchdog.set()
-            self._consumer_active = False
-            self._q = None
+            with self._state:
+                if self._q is q:
+                    self._consumer_active = False
+                    self._q = None
 
     def inject(self, text: str) -> bool:
-        """Мягкий досыл (25.09.2026): дописать сообщение хозяина в ИДУЩИЙ ход, не прерывая.
-        Замер на Claude Code 2.1.280: досланное во время работы инструмента claude
-        подхватывает на ближайшем шаге и вшивает в тот же ответ (один result);
-        досланное во время финального текста встаёт следующим ходом, который
-        читатель отдаёт как ничейный через on_stray. True, если записано в stdin."""
-        if not self.is_alive():
+        """Досыл: дописать сообщение хозяина в идущий разговор, не прерывая. Движок
+        берёт его на ближайшей границе (после инструмента вливает в тот же ход, после
+        финального текста ведёт следующим ходом), счёт эха держит разговор открытым до
+        ответа на него. Для Codex переходник подтверждает turn/steer синтетическим
+        user/isReplay. False: разговора нет или движок не поддерживает эхо, тогда
+        зовущий ждёт замок и заводит обычный ход."""
+        if not self.is_alive() or not self.replay:
             return False
         msg = {"type": "user", "message": {"role": "user", "content": text}}
-        with self._lock:
-            try:
-                self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
-                self.proc.stdin.flush()
-                return True
-            except Exception:
+        with self._state:
+            if not self._consumer_active:
                 return False
+            with self._lock:
+                try:
+                    self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                    self.proc.stdin.flush()
+                except Exception:
+                    return False
+            self._written += 1
+            return True
 
     def interrupt(self) -> None:
         """Послать protocol-interrupt (control_request) текущему ходу.
         Процесс ОСТАЁТСЯ жив (в отличие от kill): прерванный ход завершается
         result'ом с subtype=error_during_execution / is_error=True и пустым text.
-        Используется для «догонки» — когда хозяин дослал сообщение, не дождавшись
-        конца ответа: прерываем текущий ход, чтобы запустить новый на том же
-        живом процессе (история сессии сохраняется)."""
+        Используется кнопкой ⏹СТОП: процесс жив, следующий ход без холодного старта."""
         if not self.is_alive():
             return
+        with self._state:
+            self._end_on_result = True   # досланное, не взятое в работу, не держит разговор
         self._interrupt_seq += 1
         req = {
             "type": "control_request",

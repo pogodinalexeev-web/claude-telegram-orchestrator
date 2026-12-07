@@ -117,10 +117,30 @@ def _find_key(obj, key):
     return None
 
 
+_SPAN = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
+
+
+def _expire(claude, now=None):
+    """Окно, чей сброс уже прошёл, а нового замера не было, показываем пустым.
+
+    03.11.2026: замер приходит только с ходом бота, и 59% пятичасового окна провисели
+    на пульте четыре с половиной часа после сброса, пока бот молчал."""
+    now = now or time.time()
+    out = {}
+    for k, w in claude.items():
+        w = dict(w)
+        span, r = _SPAN.get(k), w.get("resets") or 0
+        if span and r and r < now:
+            w["used"] = 0.0
+            w["resets"] = int(r + span * ((now - r) // span + 1))
+        out[k] = w
+    return out
+
+
 def snapshot(chat_id, codex=False):
     """Всё для пульта: {'claude': {...}, 'codex': {...}|None, 'ctx': {...}|None}."""
     data = _load()
-    out = {"claude": data.get("claude") or {}, "claude_at": data.get("claude_at") or 0,
+    out = {"claude": _expire(data.get("claude") or {}), "claude_at": data.get("claude_at") or 0,
            "codex": None, "ctx": (data.get("ctx") or {}).get(str(chat_id))}
     if codex:
         lim, window = _codex_latest()

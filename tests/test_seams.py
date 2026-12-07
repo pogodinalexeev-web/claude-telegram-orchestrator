@@ -67,8 +67,8 @@ class T1SystemPrompt(unittest.TestCase):
         persona = tg.load_persona({"persona_path": str(template)}) if template.exists() else {}
         text = tg.build_system_prompt(bare, persona)
         for forbidden in ("календар", "Календар", "Звукограм", "Playwright", "playwright",
-                          "@Pogodinalexeev", "sudo", "__TTS__", "__CAL_PROPOSE__",
-                          "__TG_SEND_PROPOSE__", "otzhogbot", "alldanceallsing",
+                          "@owner_second", "sudo", "__TTS__", "__CAL_PROPOSE__",
+                          "__TG_SEND_PROPOSE__", "otzhogbot", "ownerhandle",
                           "100000001", "/home/owner", "owner_assistant_bot",
                           "Owner", "@@owner"):
             with self.subTest(forbidden):
@@ -262,7 +262,7 @@ class T2ProfileSnapshot(unittest.TestCase):
         self.assertEqual(tg.PROFILE["tz_offset_hours"], 3)
         self.assertEqual(str(tg.MSK), "UTC+03:00")
         self.assertEqual(tg.PROFILE["calendar_id"], "owner.calendar@example.com")
-        self.assertEqual(tg.PROFILE["owner_second_account"], "@Pogodinalexeev")
+        self.assertEqual(tg.PROFILE["owner_second_account"], "@owner_second")
         self.assertEqual(tg.PROFILE.neighbor_usernames, ["@alpha_assistant_bot", "@delta_assistant_bot"])
 
     def test_no_identity_literals_outside_profile(self):
@@ -329,7 +329,7 @@ class T2bProfileLoader(unittest.TestCase):
             # код жил в домашней папке. После переключения резидент берётся из
             # выкаченного ядра, иначе получаются две копии одного файла, которые
             # разъезжаются молча (предупреждение из deploy/cutover.md, шаг 3a).
-            "resident_module_dir": "/opt/claude-tg",
+            "resident_module_dir": "/opt/tg-bot",
             "tg_send_oneshot": "/home/owner/.local/bin/tg-send-oneshot.py",
             "tg_send_python": "/home/owner/telegram-mcp/.venv/bin/python",
             "edge_tts_bin": "/home/owner/edge-tts/.venv/bin/edge-tts",
@@ -343,7 +343,7 @@ class T2bProfileLoader(unittest.TestCase):
             "api_base": "http://127.0.0.1:8081", "voice_port": 8444,
             "router_unit": "9router", "xdg_runtime_dir": "/run/user/1000",
             "calendar_id": "owner.calendar@example.com",
-            "owner_second_account": "@Pogodinalexeev",
+            "owner_second_account": "@owner_second",
         }.items():
             with self.subTest(name):
                 self.assertEqual(p[name], value)
@@ -520,9 +520,9 @@ class T5Forwards(unittest.TestCase):
          {"forward_origin": {"type": "channel", "chat": {"title": "Закрытый"}, "message_id": 7, "date": 1}},
          "[FORWARD_META] Переслано из канала: @? (Закрытый), msg_id=7, дата=1"),
         ("пользователь",
-         {"forward_origin": {"type": "user", "sender_user": {"username": "Pogodinalexeev", "id": 100000001,
+         {"forward_origin": {"type": "user", "sender_user": {"username": "owner_second", "id": 100000001,
                                                              "first_name": "Хозяин"}}},
-         "[FORWARD_META] Переслано от пользователя: @Pogodinalexeev (id=100000001, имя=Хозяин)"),
+         "[FORWARD_META] Переслано от пользователя: @owner_second (id=100000001, имя=Хозяин)"),
         ("скрытый пользователь",
          {"forward_origin": {"type": "hidden_user", "sender_user_name": "Аноним"}},
          "[FORWARD_META] Переслано от скрытого пользователя: Аноним"),
@@ -583,7 +583,7 @@ class T8Isolation(unittest.TestCase):
         # добавлено 19.08 (часть 3): классы, которых прежняя версия не видела
         "имя живого человека": (
             r"\bOwner\b|Хозяин|\bКост[яеию]\b|\bНаст[яеию]\b|\bДин[аеы]\b|\bЛ[её]в[аеу]?\b"
-            r"|Pogodin|alldanceallsing"
+            r"|Ownersecond|ownerhandle"
         ),
         "часовой пояс конкретного города": r"\b(?:Europe|Asia|America|Africa|Australia)/[A-Za-z_]+",
         "сетевой адрес": r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?\b",
@@ -702,7 +702,7 @@ class T8Isolation(unittest.TestCase):
         }, user="beta", source="<тест>")
         text = tg.build_system_prompt(bare, {})
         for name in ("Owner", "Хозяин", "Alpha", "Alpha", "Лёве", "Beta",
-                     "Gamma", "Pogodinalexeev", "alldanceallsing"):
+                     "Gamma", "owner_second", "ownerhandle"):
             with self.subTest(name):
                 self.assertNotIn(name, text)
 
@@ -742,7 +742,7 @@ class T8Isolation(unittest.TestCase):
         строки. Разрешены только заготовки выката, тесты и слепки."""
         r = subprocess.run(
             ["git", "grep", "-l", "-e", "/home/owner", "-e", "100000001",
-             "-e", "owner_assistant_bot", "-e", "alldanceallsing"],
+             "-e", "owner_assistant_bot", "-e", "ownerhandle"],
             cwd=str(_SANDBOX), capture_output=True, text=True)
         hits = {p for p in r.stdout.split() if p}
         allowed_prefixes = ("deploy/", "inventory/", "tests/golden/", "tests/",

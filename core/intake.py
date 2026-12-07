@@ -27,8 +27,10 @@ from botctx import (
     ALBUM_BUFFER_SEC, BURST_BUFFER_SEC, COMMAND_RE, PROFILE, VOICE_DIARIZE_SEC, log,
     _album_buffers, _album_lock, _brief_level, _burst_buffers, _burst_lock,
     _RESIDENT, _RESIDENT_LOCK, ckey, in_topic, msg_topic, remember_topic_title, tkey,
+    remember_chat_title,
 )
 import engine
+import newtopic
 import pult
 from markers import parse_tts_marker
 from media import (
@@ -42,11 +44,23 @@ from menu import (
 from tgapi import api, chunk_text, send_chunked
 from turn import do_compact, process_user_text, reset_key
 from vaultio import (
-    add_to_allowlist, append_to_inbox_raw, load_allowlist, reset_session,
+    add_to_allowlist, allowlist_owner, append_to_inbox_raw, load_allowlist, reset_session,
     route_to_do_queue,
 )
 from voice import transcribe_voice
 
+
+
+_MAIN_APP = {}
+def _main_app_link():
+    """Ссылка на главное мини-приложение бота или "" (getMe.has_main_web_app, кэш на процесс)."""
+    if "v" not in _MAIN_APP:
+        try:
+            r = api("getMe").get("result") or {}
+            _MAIN_APP["v"] = f"https://t.me/{r['username']}?startapp" if r.get("has_main_web_app") else ""
+        except Exception:
+            return ""
+    return _MAIN_APP["v"]
 
 def _flush_album(group_id):
     with _album_lock:
@@ -251,6 +265,23 @@ def _group_gate(msg, chat_type):
     bot_username = PROFILE["bot_username"]
     at_bot = "@" + bot_username
     uid = msg["from"]["id"]
+    # 22.10.2026: темы, где бот молчит совсем (topic_mute), там отвечает другой агент
+    muted = (PROFILE.get("topic_mute") or {}).get(str((msg.get("chat") or {}).get("id"))) or []
+    if muted and msg_topic(msg) in {int(t) for t in muted}:
+        return _GroupGate(False, False, False, "topic_mute")
+    # 21.10.2026: группа с привязкой тем (topic_bind) — чужая тема глухо, своя без @упоминания
+    bind = PROFILE.get("topic_bind") or {}
+    ck = str((msg.get("chat") or {}).get("id"))
+    if ck in bind:
+        raw_topics = bind[ck]
+        if isinstance(raw_topics, (list, tuple, set)):
+            bound_topics = {int(t) for t in raw_topics}
+        else:
+            bound_topics = {int(raw_topics)}
+        if msg_topic(msg) not in bound_topics:
+            return _GroupGate(False, False, False, "topic_bind: not my topic")
+        if uid in load_allowlist():
+            return _GroupGate(True, False, False, "")
     text_check = msg.get("text") or msg.get("caption") or ""
     ents = (msg.get("entities") or []) + (msg.get("caption_entities") or [])
     mentioned = any(
@@ -271,6 +302,11 @@ def _group_gate(msg, chat_type):
     if stripped.startswith("@") and not stripped.lower().startswith(at_bot.lower()):
         return _GroupGate(False, mentioned, is_reply_to_bot,
                           f"addressed to other @-mention: {stripped[:40]}")
+    # 14.11.2026: в отдельных темах хозяин вызывает бота только явным @упоминанием.
+    # Реплай на сообщение бота намеренно не считается: хозяин попросил «без отдельного упоминания не отвечать».
+    mention_topics = (PROFILE.get("topic_mention_only") or {}).get(ck) or []
+    if msg_topic(msg) in {int(t) for t in mention_topics} and not mentioned:
+        return _GroupGate(False, mentioned, is_reply_to_bot, "topic_mention_only")
     # 23.09.2026: group_mention_only в профиле = в группе даже хозяин зовёт бота только @упоминанием или ответом
     only_mention = bool(PROFILE.get("group_mention_only", False))
     if (only_mention or uid != PROFILE["owner_uid"]) and not mentioned and not is_reply_to_bot:
@@ -570,6 +606,8 @@ def handle_message(msg, _from_album=False, _from_burst=False):
     беседы и все отправки этого хода идут в неё."""
     if _note_topic_service(msg):
         return
+    if not _from_album and not _from_burst:
+        newtopic.maybe_autoname(msg)  # 19.10.2026: тред с кнопки берёт имя с первой реплики
     with in_topic(msg["chat"]["id"], msg_topic(msg)):
         _handle_message(msg, _from_album, _from_burst)
 
@@ -587,6 +625,7 @@ def _handle_message(msg, _from_album=False, _from_burst=False):
     # 23.09.2026: журнал группы пишется на первом заходе (до буферизации), чтобы не дублировать
     if chat_type in ("group", "supergroup") and not _from_burst and not _from_album:
         _group_ctx_append(chat_id, msg_id, author_label, msg)
+        remember_chat_title(chat_id, (msg.get("chat") or {}).get("title"))
     gate = _group_gate(msg, chat_type)
     mentioned, is_reply_to_bot = gate.mentioned, gate.is_reply_to_bot
     if not gate.allowed:
@@ -619,12 +658,18 @@ def _handle_message(msg, _from_album=False, _from_burst=False):
     fwd_meta = _extract_forward_meta(msg)
 
     # Slash commands handled locally
-    if text.strip() == "/compact":
+    # 30.11.2026: в группе Telegram дописывает @имя_бота, /compact@имя_бота = /compact (как у /new)
+    if text.strip() == "/compact" or text.strip() == "/compact@" + str(PROFILE.get("bot_username", "")):
         do_compact(uid, chat_id)
         return
     # 23.09.2026: в группе Telegram дописывает к команде @имя_бота; /new@имя_бота = /new
     if text.strip().split("@")[0] == "/new" and (text.strip() == "/new" or text.strip().endswith("@" + str(PROFILE.get("bot_username", "")))):
-        reset_session(reset_key(uid, chat_id))   # 08.10.2026: в теме — только её беседа
+        _scope = ckey(chat_id)
+        engine.pin(engine.stored(_scope))
+        try:
+            reset_session(reset_key(uid, chat_id))   # в теме — только её беседа и её движок
+        finally:
+            engine.unpin()
         # 2026-06-06 fix: убить резидентный claude — иначе он подхватит старую сессию
         # через свой resume_sid и /new будет фикцией (sessions.json чист, jsonl продолжается).
         with _RESIDENT_LOCK:
@@ -636,29 +681,45 @@ def _handle_message(msg, _from_album=False, _from_burst=False):
         return
     # 08.10.2026: ручной переключатель движка (слово хозяина 15:00), устройство в engine.py
     _cmd = text.strip().split("@")[0]
-    if _cmd in ("/codex", "/claude", "/engine") and (text.strip() == _cmd or text.strip().endswith("@" + str(PROFILE.get("bot_username", "")))):
-        if not engine.codex_available():
-            api("sendMessage", chat_id=chat_id, text="У этого бота движок один: Клод.")
-            return
-        if _cmd == "/codex":
-            engine.set_engine("codex", reason="manual")
-            api("sendMessage", chat_id=chat_id, text="🔀 Теперь отвечает Кодекс. Вернуть Клода: /claude")
-        elif _cmd == "/claude":
-            engine.set_engine("claude", reason="manual")
-            api("sendMessage", chat_id=chat_id, text="🔀 Снова отвечает Клод, его беседа продолжается с того места. Кодекс: /codex")
-        else:
-            st = engine._read_state()
-            if st.get("engine") == "codex" and st.get("until") and time.time() >= float(st["until"]):
-                api("sendMessage", chat_id=chat_id, text="Лимит Клода уже сброшен, со следующего сообщения отвечает Клод.")
-            elif st.get("engine") == "codex":
-                tail = f" до {engine.fmt_hhmm(st['until'])} (лимит Клода)" if st.get("until") else " (включён руками)"
-                api("sendMessage", chat_id=chat_id, text=f"Сейчас отвечает Кодекс{tail}. Вернуть Клода: /claude")
+    if _cmd in ("/codex", "/claude", "/api", "/engine") and (text.strip() == _cmd or text.strip().endswith("@" + str(PROFILE.get("bot_username", "")))):
+        _scope = ckey(chat_id)
+        # ckey() keeps a topic as the tuple (chat_id, thread_id), not as the
+        # on-disk string "chat_id:tthread_id".  The old text check therefore
+        # treated every topic command as global and left its override untouched.
+        _scoped = isinstance(_scope, tuple)
+        _names = {"/claude": "claude", "/codex": "codex", "/api": "api"}
+        if _cmd in _names:
+            _name = _names[_cmd]
+            if not engine.available(_name):
+                api("sendMessage", chat_id=chat_id, text=f"Движок {_name} не настроен.")
+                return
+            if _scoped:
+                engine.set_for(_scope, _name, reason="manual")
+                _where = "только в этой теме"
             else:
-                api("sendMessage", chat_id=chat_id, text="Сейчас отвечает Клод. Перейти на Кодекс: /codex")
+                engine.set_engine(_name, reason="manual")
+                _where = "во всех беседах без отдельного выбора"
+            _label = {"claude": "Клод", "codex": "Кодекс", "api": "голый API"}[_name]
+            api("sendMessage", chat_id=chat_id,
+                text=f"🔀 Теперь отвечает {_label}, {_where}. Проверить: /engine")
+        else:
+            _name = engine.stored(_scope)
+            _label = {"claude": "Клод", "codex": "Кодекс", "api": "голый API"}.get(_name, _name)
+            _own = engine._key_str(_scope) in engine._read_overrides()
+            _tail = " (выбран для этой темы)" if _own else " (общий выбор бота)"
+            api("sendMessage", chat_id=chat_id,
+                text=f"Сейчас отвечает {_label}{_tail}. Команды: /api, /codex, /claude")
         return
     # 08.10.2026: пульт движка, модели и усилия (слово хозяина 17:23 «Делай пульт»), см. pult.py
     if _cmd in pult.COMMANDS and (text.strip() == _cmd or text.strip().endswith("@" + str(PROFILE.get("bot_username", "")))):
-        _pt, _pk = pult.render()
+        if pult.scoped_profile() and uid != allowlist_owner():
+            return
+        _scope = ckey(chat_id) if pult.scoped_profile() else None
+        _pt, _pk = pult.render(_scope)
+        # 06.12.2026, слово хозяина «в личке и в чате должен быть»: в группе меню-кнопки нет,
+        # поэтому при заведённом мини-приложении бота даём ссылку t.me/<бот>?startapp.
+        if str(chat_id).startswith("-") and _main_app_link():
+            _pk = dict(_pk); _pk["inline_keyboard"] = [[{"text": "🎛 Открыть пульт", "url": _main_app_link()}]] + list(_pk.get("inline_keyboard", []))
         api("sendMessage", chat_id=chat_id, text=_pt, reply_markup=json.dumps(_pk))
         return
     if text.strip() == "/menu":
