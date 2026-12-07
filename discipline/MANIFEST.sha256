@@ -1,0 +1,16 @@
+673848b3b20db6a0d7264bb05aa236f5f9dceee12f8afeae02efe67e604c19e4  ./START-HERE.md
+cc34cf7dbede98f01596126e38c0cf6cc629f784d71fbc64262ac9117373070e  ./hooks/compact.py
+d06766ac4adf166805f64e0f1beef2da431a95d34ace6e32b08fd5a87d71f53d  ./hooks/gate.py
+6da5f68aa775eb02f9953acf5cf0d3903389eff45d6e83f65657624aceacc9cf  ./hooks/rules/action.md
+ae3283de109eb7ee380160182c3c10b10afc43091992da7afea88080edd64c7a  ./hooks/rules/diy.md
+4d55971f9cdd42c312e8a98c6deb7cabc2b47dbb2e1f17c92e8c57c95de62196  ./hooks/rules/honesty.md
+418933908a2fbb5868d8351d56c9795b5d1adedd5954a6d7f834f6f2680f8462  ./hooks/rules/memory.md
+4032aded55bccaf0fa5168e9c39faa1445c1c7cb6c195af45aebd0adb10f481e  ./hooks/rules/simple.md
+4ab9a1787a1aac3267b8a8ca1fcd0dbb5d499bd321bb99ed8128b3c5fc0ea57d  ./hooks/rules/spine.md
+620bd25b4db9878a711a95d89d282001cdfb53a78cccb6a70bf5803bcc3a3101  ./hooks/rules/style.md
+f131752c36622352bc71586d7c77885a97edfdfc8d45d32317bc2d24dff1bbf1  ./hooks/rules/terse.md
+6e569cae77c78e36ff8405c91c7587214c31af16480bf1695a15bf57ea3d43dd  ./hooks/rules/time.md
+4b750aa29e99955c8ff34aaa95a9adca62fa49fa5905f11a62ebfcb993704a02  ./hooks/rules/verify.md
+9afb09801fd3b4c6fa2bee6deef98348b2c06de17e3be4b7f1a6f81bccab7716  ./hooks/safety.py
+8c2df94c7f768b5a420ee23d6c484578e945844ea8bde99b16b50a13f13ff61f  ./install.py
+2a848aca95776117d59bbc9704ebb71c348e569a4c3ddb0c9ad6814322cbc577  ./test_package.py

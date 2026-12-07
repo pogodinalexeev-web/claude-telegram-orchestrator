@@ -78,16 +78,18 @@ flowchart LR
 | `core/` | The **production core**: 18 modules, shared by every owner on the machine. Entry point `tg-bot.py`, then `intake` → `turn` → `claude_run`. See [`core/ARCHITECTURE.md`](core/ARCHITECTURE.md). |
 | `vault_rag/` | The semantic search engine — hybrid (vector + full-text), local, GPU-free, with a warm daemon serving several vaults at once. ([how and why](docs/rag-search.md)) |
 | `deploy/` | systemd unit, the sync package, a full profile example. |
-| `docs/` | Deep dives: [search](docs/rag-search.md), [sync](docs/sync.md). |
+| `docs/` | Deep dives: [search](docs/rag-search.md), [sync](docs/sync.md), [bring-your-own voice keys](docs/voice-keys.md). |
 | `tests/` | Pure-function tests and seam tests, including the isolation sweep. |
 | `vault_example/` | A de-personalized skeleton of the knowledge base (structure + rules, no content). |
 | `infra/` | Deployment examples: own Bot API server (Docker), systemd units, the voice shim. |
 | `deep_research/` | A browser bridge: drives a stealth browser on the server to use a web-UI-only feature and read the result back. |
 | `prompts/` | A sanitized example system prompt — the *shape* of the rules without private content. |
+| `discipline/` | A **portable discipline pack**: auto-compaction + ten behavioural rules as hooks for Claude Code **and** Codex, fully de-personalised. Drop it into any project. Start at [`discipline/START-HERE.md`](discipline/START-HERE.md). |
 
-> **Not included by design:** skills and behavioural hooks. They carry the owner's
-> entire working methodology — the part that cannot be anonymised without turning into
-> an empty husk. They are described in the sections below instead.
+> **Mostly not included by design:** the owner's skills and the bulk of the behavioural
+> hooks carry a whole working methodology — the part that cannot be anonymised without
+> turning into an empty husk. The one exception is [`discipline/`](discipline/): the
+> generic, owner-independent subset of the hooks, which ships here in full.
 
 ## How it works
 
